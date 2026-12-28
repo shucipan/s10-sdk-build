@@ -45,7 +45,7 @@ diff --git a/src/S10_sdk_deploy/cmake/S10.cmake b/src/S10_sdk_deploy/cmake/S10.c
 new file mode 100644
 --- /dev/null
 +++ b/src/S10_sdk_deploy/cmake/S10.cmake
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,71 @@
 +# Only the private executable opts into the fixed callback shape. Header
 +# consumers and releases other than Jazzy use Node::create_subscription.
 +option(S10_FIXED_CALLBACKS "Use the SDK's fixed Jazzy callback signatures" ON)
@@ -62,13 +62,16 @@ new file mode 100644
 +  endif()
 +endfunction()
 +
-+function(s10_signature out source prefix)
++function(s10_signature out source prefix scope)
++  if(scope STREQUAL "ROS")
++    set(ros_config "${rclcpp_DIR}|${rclcpp_VERSION}|${S10_FIXED_CALLBACKS}")
++  endif()
 +  get_filename_component(_path "${CMAKE_CXX_COMPILER}" PROGRAM)
 +  get_filename_component(_compiler "${_path}" REALPATH)
 +  get_filename_component(_root "${source}" REALPATH)
 +  get_filename_component(_install "${prefix}" REALPATH)
 +  string(SHA256 signature
-+    "${_root}|${_install}|${_compiler}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_RELEASE}|${CMAKE_BUILD_TYPE}|${BUILD_PLATFORM}|${rclcpp_DIR}|${rclcpp_VERSION}|${S10_FIXED_CALLBACKS}|${CMAKE_GENERATOR}|${CMAKE_TOOLCHAIN_FILE}|${CMAKE_SYSROOT}")
++    "${_root}|${_install}|${_compiler}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_RELEASE}|${CMAKE_BUILD_TYPE}|${BUILD_PLATFORM}|${scope}|${ros_config}|${CMAKE_GENERATOR}|${CMAKE_TOOLCHAIN_FILE}|${CMAKE_SYSROOT}")
 +  set(${out} "${signature}" PARENT_SCOPE)
 +endfunction()
 +
@@ -79,19 +82,24 @@ new file mode 100644
 +    return()
 +  endif()
 +  get_filename_component(build "${CMAKE_BINARY_DIR}/../drdds" ABSOLUTE)
-+  set(manifest "${build}/s10-stage/parts")
-+  if(NOT EXISTS "${manifest}")
++  set(core "${build}/s10-stage/parts")
++  set(ros "${build}/native/s10-stage/parts")
++  if(NOT EXISTS "${core}" OR NOT EXISTS "${ros}" OR CMAKE_VERSION VERSION_LESS 3.28)
 +    return()
 +  endif()
 +  get_filename_component(prefix "${drdds_DIR}/../../.." ABSOLUTE)
-+  s10_signature(expected "${CMAKE_SOURCE_DIR}" "${prefix}")
-+  file(STRINGS "${manifest}" entries)
++  s10_signature(want_core "${CMAKE_SOURCE_DIR}" "${prefix}" CORE)
++  s10_signature(want_ros "${CMAKE_SOURCE_DIR}" "${prefix}" ROS)
++  file(STRINGS "${core}" entries)
++  file(STRINGS "${ros}" endpoints)
 +  list(POP_FRONT entries signature archive)
-+  if(NOT signature STREQUAL expected)
++  list(POP_FRONT endpoints ros_signature)
++  if(NOT signature STREQUAL want_core OR NOT ros_signature STREQUAL want_ros)
 +    return()
 +  endif()
++  list(APPEND entries ${endpoints})
 +  foreach(part IN ITEMS "${archive}" ${entries})
-+    string(FIND "${part}" "${build}/s10-stage/" at)
++    string(FIND "${part}" "${build}/" at)
 +    if(NOT at EQUAL 0 OR NOT EXISTS "${part}")
 +      return()
 +    endif()
@@ -99,13 +107,10 @@ new file mode 100644
 +
 +  # Also check the original object targets for a --packages-select rebuild.
 +  # A single Make graph owns all object dependencies, including new headers.
-+  if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
-+    set(jobserver JOB_SERVER_AWARE TRUE)
-+  endif()
 +  add_custom_target(check_s10_parts
 +    COMMAND "${CMAKE_MAKE_PROGRAM}" -C "${build}" s10_compile
-+    ${jobserver} VERBATIM)
-+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${manifest}")
++    JOB_SERVER_AWARE TRUE VERBATIM)
++  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${core}" "${ros}")
 +  add_library(interface STATIC IMPORTED)
 +  set_property(TARGET interface PROPERTY IMPORTED_LOCATION "${archive}")
 +  set_source_files_properties(${entries} PROPERTIES EXTERNAL_OBJECT TRUE)
@@ -116,33 +121,12 @@ diff --git a/src/S10_sdk_deploy/cmake/stage/CMakeLists.txt b/src/S10_sdk_deploy/
 new file mode 100644
 --- /dev/null
 +++ b/src/S10_sdk_deploy/cmake/stage/CMakeLists.txt
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,51 @@
 +# Entered only by the sibling drdds package in a native colcon workspace.
 +# No configure step, generation or compilation takes place before colcon.
 +cmake_minimum_required(VERSION 3.20)
 +get_filename_component(sdk "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 +include("${sdk}/cmake/S10.cmake")
-+if(NOT S10_OVERLAP OR CMAKE_CROSSCOMPILING OR
-+    (CMAKE_BUILD_TYPE AND NOT CMAKE_BUILD_TYPE STREQUAL "Release") OR
-+    NOT CMAKE_GENERATOR STREQUAL "Unix Makefiles" OR
-+    NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-+  return()
-+endif()
-+if(BUILD_PLATFORM STREQUAL "arm")
-+  find_program(native_cxx NAMES aarch64-linux-gnu-g++)
-+  get_filename_component(native "${native_cxx}" REALPATH)
-+  get_filename_component(actual "${CMAKE_CXX_COMPILER}" REALPATH)
-+  if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$" OR NOT native STREQUAL actual)
-+    return()
-+  endif()
-+elseif(NOT BUILD_PLATFORM STREQUAL "x86" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
-+  return()
-+endif()
-+
-+find_package(rclcpp QUIET)
-+if(NOT rclcpp_FOUND)
-+  return()
-+endif()
 +set(CMAKE_BUILD_TYPE Release)
 +set(CMAKE_CXX_STANDARD 17)
 +set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -157,32 +141,38 @@ new file mode 100644
 +  "${THIRD_PARTY}/eigen" "${THIRD_PARTY}/gamepad/include"
 +  "${THIRD_PARTY}/onnxruntime/${BUILD_PLATFORM}/include")
 +
-+set(hardware "${sdk}/state_machine/quadruped_wheel/components/hardware.cpp")
-+file(GLOB_RECURSE sources "${sdk}/state_machine/*.c*")
-+list(REMOVE_ITEM sources "${hardware}")
-+add_library(s10_logic OBJECT "${sdk}/main.cpp" ${sources})
-+ament_target_dependencies(s10_logic rclcpp std_msgs)
-+s10_private_options(s10_logic)
-+set_target_properties(s10_logic PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)
-+set_source_files_properties("${sdk}/main.cpp"
-+  "${sdk}/state_machine/parameters/s10_control_parameters.cpp"
-+  PROPERTIES UNITY_GROUP state)
++set(components "${sdk}/state_machine/quadruped_wheel/components")
++set(transport "${components}/native_ros.cpp" "${components}/hardware.cpp")
 +
-+# Only this translation unit uses generated drdds headers. No drdds
-+# runtime or typesupport library is linked until the regular SDK phase.
-+add_library(s10_ros OBJECT "${hardware}")
-+ament_target_dependencies(s10_ros rclcpp std_msgs)
-+target_link_libraries(s10_ros drdds__rosidl_generator_cpp)
-+add_dependencies(s10_ros drdds__cpp)
-+s10_private_options(s10_ros)
-+add_subdirectory("${sdk}/interface" interface)
-+set_target_properties(interface PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
-+add_dependencies(s10_headers s10_ros)
-+add_dependencies(s10_compile s10_ros s10_logic interface)
-+
-+s10_signature(signature "${sdk}" "${CMAKE_INSTALL_PREFIX}")
-+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/parts" CONTENT
-+  "${signature}\n$<TARGET_FILE:interface>\n$<JOIN:$<TARGET_OBJECTS:s10_logic>,\n>\n$<JOIN:$<TARGET_OBJECTS:s10_ros>,\n>\n")
++if(S10_DDS_INNER)
++  find_package(rclcpp QUIET)
++  if(NOT rclcpp_FOUND)
++    return()
++  endif()
++  add_library(s10_ros OBJECT ${transport})
++  ament_target_dependencies(s10_ros rclcpp std_msgs)
++  target_link_libraries(s10_ros drdds__rosidl_generator_cpp)
++  add_dependencies(s10_ros drdds__cpp)
++  s10_private_options(s10_ros)
++  add_dependencies(s10_compile s10_ros)
++  s10_signature(signature "${sdk}" "${CMAKE_INSTALL_PREFIX}" ROS)
++  file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/parts" CONTENT
++    "${signature}\n$<JOIN:$<TARGET_OBJECTS:s10_ros>,\n>\n")
++else()
++  file(GLOB_RECURSE sources "${sdk}/state_machine/*.c*")
++  list(REMOVE_ITEM sources ${transport})
++  add_library(s10_logic OBJECT ${sources} "${sdk}/main.cpp")
++  s10_private_options(s10_logic)
++  set_target_properties(s10_logic PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)
++  set_source_files_properties("${sdk}/main.cpp"
++    "${sdk}/state_machine/parameters/s10_control_parameters.cpp"
++    PROPERTIES UNITY_GROUP state)
++  add_subdirectory("${sdk}/interface" interface)
++  set_target_properties(interface PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
++  s10_signature(signature "${sdk}" "${CMAKE_INSTALL_PREFIX}" CORE)
++  file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/parts" CONTENT
++    "${signature}\n$<TARGET_FILE:interface>\n$<JOIN:$<TARGET_OBJECTS:s10_logic>,\n>\n")
++endif()
 diff --git a/src/S10_sdk_deploy/include/types/common_types.h b/src/S10_sdk_deploy/include/types/common_types.h
 --- a/src/S10_sdk_deploy/include/types/common_types.h
 +++ b/src/S10_sdk_deploy/include/types/common_types.h
@@ -241,40 +231,51 @@ new file mode 100644
 diff --git a/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp b/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
 --- a/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
 +++ b/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
-@@ -10,11 +10,15 @@
+@@ -10,11 +10,13 @@
   */
  
  #pragma once
-+#include "s10_subscription.hpp"
++#include "s10_transport.hpp"
  
  
  #include "common_types.h"
  #include "robot_interface.h"
  #include "dds_types.h"
 +#include "basic_function.hpp"
-+#include "rclcpp/executors.hpp"
-+#include "rclcpp/node.hpp"
  
  #include "drdds/msg/joints_data.hpp"
  #include "drdds/msg/joints_data_cmd.hpp"
-@@ -50,9 +54,9 @@
+@@ -49,10 +51,10 @@
+     double time_stamp_;
      float remain_bat;
  
-     rclcpp::Publisher<drdds::msg::JointsDataCmd>::SharedPtr joint_cmd_pub_;
+-    rclcpp::Publisher<drdds::msg::JointsDataCmd>::SharedPtr joint_cmd_pub_;
 -    rclcpp::Subscription<drdds::msg::JointsData>::SharedPtr joint_data_sub_;
 -    rclcpp::Subscription<drdds::msg::ImuData>::SharedPtr imu_data_sub_;
 -    rclcpp::Subscription<drdds::msg::BatteryData>::SharedPtr health_data_sub_;
++    s10::CommandPublisher joint_cmd_pub_;
 +    s10::Reader<drdds::msg::JointsData> joint_data_sub_;
 +    s10::Reader<drdds::msg::ImuData> imu_data_sub_;
 +    s10::Reader<drdds::msg::BatteryData> health_data_sub_;
  
  
      bool IsDataUpdatedFinished() {
-@@ -125,11 +129,14 @@
+@@ -73,7 +75,7 @@
+         while (!IsDataUpdatedFinished()) {
+             ++cnt;
+             this->RefreshRobotData();
+-            rclcpp::spin_some(this->get_node());
++            s10::spin_some(this->get_node());
+             current_joint_pos = this->GetJointPosition();
+ 
+             for (int i = 0; i < dof_num_; ++i) {
+@@ -124,12 +126,15 @@
+         joint_data_id_.resize(dof_num_);
          battery_data_.resize(BATTERY_DATA_SIZE);
  
-         joint_cmd_pub_ = node_->create_publisher<drdds::msg::JointsDataCmd>("/JOINTS_CMD", 10);
+-        joint_cmd_pub_ = node_->create_publisher<drdds::msg::JointsDataCmd>("/JOINTS_CMD", 10);
 -        joint_data_sub_ = node_->create_subscription<drdds::msg::JointsData>("/JOINTS_DATA", rclcpp::QoS(10).best_effort(),
++        joint_cmd_pub_ = s10::command_publisher(node_);
 +        joint_data_sub_ = s10::subscribe<drdds::msg::JointsData>(
 +            node_, "/JOINTS_DATA", rclcpp::QoS(10).best_effort(),
                                      std::bind(&DdsInterface::Handler, this,std::placeholders::_1));
@@ -288,6 +289,45 @@ diff --git a/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp b/src
                                      std::bind(&DdsInterface::HandlerHealth, this, std::placeholders::_1));
          
          sleep(1);
+@@ -199,7 +204,7 @@
+                 msg.data.joints_data[i].control_word = control_word[j];
+             }
+             std::cout << "ResetJointError publish!! \n" << std::endl;
+-            joint_cmd_pub_->publish(msg);
++            s10::publish(joint_cmd_pub_, msg);
+             usleep(10 * 1000);
+         }
+     }
+@@ -218,7 +223,7 @@
+             msg.data.joints_data[i].control_word = kIndexMotorControl;
+         }
+         std::cout << "SetJointCommand publish!! \n" << std::endl;
+-        joint_cmd_pub_->publish(msg);
++        s10::publish(joint_cmd_pub_, msg);
+     }
+ 
+     virtual VecXf GetMotorTemperture() {
+diff --git a/src/S10_sdk_deploy/interface/robot/hardware/s10_interface.hpp b/src/S10_sdk_deploy/interface/robot/hardware/s10_interface.hpp
+--- a/src/S10_sdk_deploy/interface/robot/hardware/s10_interface.hpp
++++ b/src/S10_sdk_deploy/interface/robot/hardware/s10_interface.hpp
+@@ -16,7 +16,7 @@
+             ++cnt;
+             usleep(1000);
+ 
+-            rclcpp::spin_some(this->get_node());
++            s10::spin_some(this->get_node());
+             current_joint_pos = this->GetJointPosition();
+             for (int i = 0; i < dof_num_; ++i) {
+                 if (!data_updated_[i] && current_joint_pos(i) != last_joint_pos(i) &&
+@@ -114,7 +114,7 @@
+             msg.data.joints_data[i].kd = input(i, 2);
+             msg.data.joints_data[i].control_word = kIndexMotorControl;
+         }
+-        joint_cmd_pub_->publish(msg);
++        s10::publish(joint_cmd_pub_, msg);
+ 
+     }
+ 
 diff --git a/src/S10_sdk_deploy/interface/robot/robot_interface.h b/src/S10_sdk_deploy/interface/robot/robot_interface.h
 --- a/src/S10_sdk_deploy/interface/robot/robot_interface.h
 +++ b/src/S10_sdk_deploy/interface/robot/robot_interface.h
@@ -327,24 +367,40 @@ diff --git a/src/S10_sdk_deploy/interface/robot/robot_interface.h b/src/S10_sdk_
          return node_;
      }
      /**
+diff --git a/src/S10_sdk_deploy/interface/robot/s10_runtime.h b/src/S10_sdk_deploy/interface/robot/s10_runtime.h
+new file mode 100644
+--- /dev/null
++++ b/src/S10_sdk_deploy/interface/robot/s10_runtime.h
+@@ -0,0 +1,8 @@
++#pragma once
++
++// Keep the ROS node implementation out of the state machine's includes.
++namespace s10 {
++void initialize();
++bool running();
++void shutdown();
++}  // namespace s10
 diff --git a/src/S10_sdk_deploy/interface/robot/s10_subscription.hpp b/src/S10_sdk_deploy/interface/robot/s10_subscription.hpp
 new file mode 100644
 --- /dev/null
 +++ b/src/S10_sdk_deploy/interface/robot/s10_subscription.hpp
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,53 @@
 +#pragma once
 +
 +#include <functional>
 +#include <memory>
-+#include <stdexcept>
 +#include <utility>
++#include <rclcpp/qos.hpp>
++#include <rosidl_typesupport_cpp/message_type_support.hpp>
++#ifndef S10_FIXED_CALLBACKS
 +#include <rclcpp/node.hpp>
 +#include <rclcpp/subscription.hpp>
-+#include <rclcpp/get_message_type_support_handle.hpp>
-+#include <rclcpp/node_interfaces/node_topics_interface.hpp>
-+#include <rclcpp/logging.hpp>
++#endif
++
++namespace rclcpp { class Node; }
 +
 +namespace s10 {
++using NodePtr = std::shared_ptr<rclcpp::Node>;
 +
 +#ifndef S10_FIXED_CALLBACKS
 +
@@ -352,127 +408,66 @@ new file mode 100644
 +using Reader = typename rclcpp::Subscription<Message>::SharedPtr;
 +
 +template<class Message, class Callback>
-+Reader<Message> subscribe(const rclcpp::Node::SharedPtr& node, const char* name,
++Reader<Message> subscribe(const NodePtr& node, const char* name,
 +                          const rclcpp::QoS& qos, Callback callback) {
 +    return node->create_subscription<Message>(name, qos, std::move(callback));
 +}
 +
 +#else
 +
-+// The five subscriptions in rl_deploy use one shared-pointer callback shape.
-+// Bind that shape once instead of instantiating every rclcpp callback variant
-+// for each message. The ROS executor still takes typed messages directly.
-+class FixedReader final : public rclcpp::SubscriptionBase {
-+    using Info = rclcpp::MessageInfo;
-+    using Bytes = std::shared_ptr<rclcpp::SerializedMessage>;
-+    using Dynamic = rclcpp::dynamic_typesupport::DynamicMessage::SharedPtr;
-+    using Allocate = std::shared_ptr<void> (*)();
-+    using Deliver = std::function<void(std::shared_ptr<void>)>;
-+
-+    const rclcpp::SubscriptionOptions options_;
-+    const Allocate allocate_;
-+    const Deliver deliver_;
-+
-+public:
-+    FixedReader(rclcpp::node_interfaces::NodeBaseInterface* base,
-+                const rosidl_message_type_support_t& type, const std::string& topic,
-+                const rclcpp::QoS& qos, const rclcpp::SubscriptionOptions& options,
-+                Allocate allocate, Deliver deliver)
-+        : SubscriptionBase(base, type, topic, options.to_rcl_subscription_options(qos),
-+                           options.event_callbacks, options.use_default_callbacks),
-+          options_(options), allocate_(allocate), deliver_(std::move(deliver)) {
-+        TRACETOOLS_TRACEPOINT(rclcpp_subscription_init,
-+            static_cast<const void*>(get_subscription_handle().get()), static_cast<const void*>(this));
-+        TRACETOOLS_TRACEPOINT(rclcpp_subscription_callback_added,
-+            static_cast<const void*>(this), static_cast<const void*>(&deliver_));
-+        TRACETOOLS_TRACEPOINT(rclcpp_callback_register,
-+            static_cast<const void*>(&deliver_), "s10::FixedReader");
-+    }
-+
-+    std::shared_ptr<void> create_message() override { return allocate_(); }
-+    void return_message(std::shared_ptr<void>& msg) override { msg.reset(); }
-+    void handle_message(std::shared_ptr<void>& msg, const Info& info) override {
-+        if (!matches_any_intra_process_publishers(&info.get_rmw_message_info().publisher_gid)) {
-+            dispatch(msg);
-+        }
-+    }
-+
-+    void handle_loaned_message(void* data, const Info& info) override {
-+#ifdef S10_SUBSCRIBER_OWNS_LOAN
-+        // Beginning with Jazzy rclcpp 28.1.23 the subscription owns the loan.
-+        auto release = [handle = get_subscription_handle()](void* ptr) {
-+            if (ptr && rcl_return_loaned_message_from_subscription(handle.get(), ptr) != RCL_RET_OK) {
-+                RCLCPP_ERROR(rclcpp::get_logger("rl_deploy"), "DDS loan: %s",
-+                             rcl_get_error_string().str);
-+                rcl_reset_error();
-+            }
-+        };
-+        std::shared_ptr<void> msg(data, std::move(release));
-+#else
-+        // On earlier Jazzy releases the executor returns it after this call.
-+        std::shared_ptr<void> msg(data, [](void*) {});
-+#endif
-+        handle_message(msg, info);
-+    }
-+
-+    // Fixed native ROS messages only, just like the shared-pointer callbacks
-+    // supplied to Node::create_subscription at these five call sites.
-+    Bytes create_serialized_message() override {
-+        return std::make_shared<rclcpp::SerializedMessage>();
-+    }
-+    void return_serialized_message(Bytes& msg) override { msg.reset(); }
-+    void handle_serialized_message(const Bytes&, const Info&) override { wrong_kind(); }
-+    rclcpp::dynamic_typesupport::DynamicMessageType::SharedPtr
-+    get_shared_dynamic_message_type() override { wrong_kind(); }
-+    Dynamic get_shared_dynamic_message() override { wrong_kind(); }
-+    rclcpp::dynamic_typesupport::DynamicSerializationSupport::SharedPtr
-+    get_shared_dynamic_serialization_support() override { wrong_kind(); }
-+    Dynamic create_dynamic_message() override { wrong_kind(); }
-+    void return_dynamic_message(Dynamic&) override { wrong_kind(); }
-+    void handle_dynamic_message(const Dynamic&, const Info&) override { wrong_kind(); }
-+
-+private:
-+    void dispatch(const std::shared_ptr<void>& msg) const {
-+        TRACETOOLS_TRACEPOINT(callback_start, static_cast<const void*>(&deliver_), false);
-+        deliver_(msg);
-+        TRACETOOLS_TRACEPOINT(callback_end, static_cast<const void*>(&deliver_));
-+    }
-+
-+    [[noreturn]] static void wrong_kind() {
-+        throw rclcpp::exceptions::UnimplementedError("S10 typed subscription requires a native ROS message");
-+    }
-+};
++class FixedReader;
++using Allocate = std::shared_ptr<void> (*)();
++using Deliver = std::function<void(std::shared_ptr<void>)>;
++std::shared_ptr<FixedReader> make_reader(
++    const NodePtr&, const char*, const rclcpp::QoS&, const rosidl_message_type_support_t&,
++    Allocate, Deliver);
 +
 +template<class Message>
 +using Reader = std::shared_ptr<FixedReader>;
 +
 +template<class Message, class Callback>
-+Reader<Message> subscribe(const rclcpp::Node::SharedPtr& node, const char* name,
++Reader<Message> subscribe(const NodePtr& node, const char* name,
 +                          const rclcpp::QoS& qos, Callback callback) {
-+    auto topics = node->get_node_topics_interface();
-+    auto base = topics->get_node_base_interface();
-+    if (base->get_use_intra_process_default() || base->get_enable_topic_statistics_default()) {
-+        throw std::logic_error("Use -DS10_FIXED_CALLBACKS=OFF for non-default node options");
-+    }
-+    // SDK topics are all absolute names and have no parameter-based QoS overrides.
-+    const rclcpp::SubscriptionOptions options;
-+    const auto& type = rclcpp::get_message_type_support_handle<Message>();
++    const auto* type = rosidl_typesupport_cpp::get_message_type_support_handle<Message>();
 +    auto allocate = []() -> std::shared_ptr<void> { return std::make_shared<Message>(); };
 +    auto invoke = [call = std::move(callback)](std::shared_ptr<void> msg) {
 +        call(std::static_pointer_cast<Message>(msg));
 +    };
-+    auto reader = std::make_shared<FixedReader>(
-+        base, type, name, qos, options, allocate, std::move(invoke));
-+    topics->add_subscription(reader, options.callback_group);
-+    return reader;
++    return make_reader(node, name, qos, *type, allocate, std::move(invoke));
 +}
 +
 +#endif
 +}  // namespace s10
+diff --git a/src/S10_sdk_deploy/interface/robot/s10_transport.hpp b/src/S10_sdk_deploy/interface/robot/s10_transport.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/S10_sdk_deploy/interface/robot/s10_transport.hpp
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include "s10_runtime.h"
++#include "s10_subscription.hpp"
++#include "drdds/msg/joints_data_cmd.hpp"
++#include <rclcpp/time.hpp>
++
++namespace rclcpp {
++template<typename MessageT, typename AllocatorT> class Publisher;
++}
++
++namespace s10 {
++using Command = drdds::msg::JointsDataCmd;
++using CommandPublisher = std::shared_ptr<rclcpp::Publisher<Command, std::allocator<void>>>;
++
++NodePtr make_node();
++void spin(const NodePtr& node);
++void spin_some(const NodePtr& node);
++CommandPublisher command_publisher(const NodePtr& node);
++void publish(const CommandPublisher& pub, const Command& cmd);
++}  // namespace s10
 diff --git a/src/S10_sdk_deploy/interface/user_command/dds_command_interface.hpp b/src/S10_sdk_deploy/interface/user_command/dds_command_interface.hpp
 --- a/src/S10_sdk_deploy/interface/user_command/dds_command_interface.hpp
 +++ b/src/S10_sdk_deploy/interface/user_command/dds_command_interface.hpp
-@@ -10,11 +10,12 @@
+@@ -10,11 +10,11 @@
   *
   */
  #pragma once
@@ -482,22 +477,32 @@ diff --git a/src/S10_sdk_deploy/interface/user_command/dds_command_interface.hpp
  #include "drdds/msg/steer.hpp"
  #include "std_msgs/msg/string.hpp"
 -#include "rclcpp/rclcpp.hpp"
-+#include "rclcpp/node.hpp"
  
  #include <chrono>
  #include <cstring>
-@@ -29,8 +30,8 @@
+@@ -28,9 +28,9 @@
+ 
  class DdsCommandInterface : public UserCommandInterface {
  private:
-     rclcpp::Node::SharedPtr node_;
+-    rclcpp::Node::SharedPtr node_;
 -    rclcpp::Subscription<drdds::msg::Steer>::SharedPtr steer_sub_;
 -    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr key_sub_;
++    s10::NodePtr node_;
 +    s10::Reader<drdds::msg::Steer> steer_sub_;
 +    s10::Reader<std_msgs::msg::String> key_sub_;
  
      std::mutex cmd_mutex_;
  
-@@ -118,13 +119,13 @@
+@@ -107,7 +107,7 @@
+      * @brief 设置 ROS 2 节点（需在 Start 前调用）
+      * @param node  共享的 rclcpp 节点指针
+      */
+-    void SetNode(rclcpp::Node::SharedPtr node) {
++    void SetNode(s10::NodePtr node) {
+         node_ = node;
+     }
+ 
+@@ -118,13 +118,13 @@
          }
  
          // 订阅 /STEER 话题（轴指令），参考 basic_server 发出端
@@ -515,6 +520,26 @@ diff --git a/src/S10_sdk_deploy/interface/user_command/dds_command_interface.hpp
              std::bind(&DdsCommandInterface::KeyCallback, this, std::placeholders::_1));
  
          std::cout << "\n╔════════════════════════════════════════════════╗\n"
+diff --git a/src/S10_sdk_deploy/main.cpp b/src/S10_sdk_deploy/main.cpp
+--- a/src/S10_sdk_deploy/main.cpp
++++ b/src/S10_sdk_deploy/main.cpp
+@@ -13,7 +13,7 @@
+ 
+ int main(){
+     std::cout << "State Machine Start Running" << std::endl;
+-    rclcpp::init(0, 0);
++    s10::initialize();
+     //KeyBoard control
+     std::shared_ptr<StateMachineBase> fsm = std::make_shared<qw::QwStateMachine>(RobotName::S10, RemoteCommandType::kKeyBoard);
+     //Gamepad control (UDP)
+@@ -25,6 +25,6 @@
+     fsm->Run();
+     fsm->Stop();
+ 
+-    rclcpp::shutdown();
++    s10::shutdown();
+     return 0;
+ }
 diff --git a/src/S10_sdk_deploy/run_policy/s10_gains.cpp b/src/S10_sdk_deploy/run_policy/s10_gains.cpp
 new file mode 100644
 --- /dev/null
@@ -623,11 +648,11 @@ new file mode 100644
 +RobotInterface::RobotInterface(const std::string& robot_name, int dof_num):robot_name_(robot_name), dof_num_(dof_num){
 +    start_flag_ = true;
 +    joint_cmd_ = Eigen::Matrix<float, Eigen::Dynamic, 5>::Zero(dof_num_, 5);
-+    node_ = std::make_shared<rclcpp::Node>("rl_deploy");
++    node_ = s10::make_node();
 +}
 +
 +void RobotInterface::SpinNode() {
-+    rclcpp::spin(get_node());
++    s10::spin(get_node());
 +}
 +}  // namespace interface
 +
@@ -647,6 +672,136 @@ new file mode 100644
 +    }
 +}
 +}  // namespace qw
+diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/native_ros.cpp b/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/native_ros.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/native_ros.cpp
+@@ -0,0 +1,125 @@
++#include "s10_transport.hpp"
++
++#include <stdexcept>
++#include <rclcpp/executors.hpp>
++#include <rclcpp/logging.hpp>
++#include <rclcpp/node.hpp>
++#include <rclcpp/node_interfaces/node_topics_interface.hpp>
++#include <rclcpp/subscription.hpp>
++#include <rclcpp/utilities.hpp>
++
++namespace s10 {
++
++void initialize() { rclcpp::init(0, 0); }
++bool running() { return rclcpp::ok(); }
++void shutdown() { rclcpp::shutdown(); }
++
++NodePtr make_node() { return std::make_shared<rclcpp::Node>("rl_deploy"); }
++void spin(const NodePtr& node) { rclcpp::spin(node); }
++void spin_some(const NodePtr& node) { rclcpp::spin_some(node); }
++
++CommandPublisher command_publisher(const NodePtr& node) {
++    return node->create_publisher<Command>("/JOINTS_CMD", 10);
++}
++void publish(const CommandPublisher& pub, const Command& cmd) { pub->publish(cmd); }
++
++#ifdef S10_FIXED_CALLBACKS
++// The five subscriptions in rl_deploy use one shared-pointer callback shape.
++// Bind that shape once instead of instantiating every rclcpp callback variant
++// for each message. The ROS executor still takes typed messages directly.
++class FixedReader final : public rclcpp::SubscriptionBase {
++    using Info = rclcpp::MessageInfo;
++    using Bytes = std::shared_ptr<rclcpp::SerializedMessage>;
++    using Dynamic = rclcpp::dynamic_typesupport::DynamicMessage::SharedPtr;
++
++    const rclcpp::SubscriptionOptions options_;
++    const Allocate allocate_;
++    const Deliver deliver_;
++
++public:
++    FixedReader(rclcpp::node_interfaces::NodeBaseInterface* base,
++                const rosidl_message_type_support_t& type, const std::string& topic,
++                const rclcpp::QoS& qos, const rclcpp::SubscriptionOptions& options,
++                Allocate allocate, Deliver deliver)
++        : SubscriptionBase(base, type, topic, options.to_rcl_subscription_options(qos),
++                           options.event_callbacks, options.use_default_callbacks),
++          options_(options), allocate_(allocate), deliver_(std::move(deliver)) {
++        TRACETOOLS_TRACEPOINT(rclcpp_subscription_init,
++            static_cast<const void*>(get_subscription_handle().get()), static_cast<const void*>(this));
++        TRACETOOLS_TRACEPOINT(rclcpp_subscription_callback_added,
++            static_cast<const void*>(this), static_cast<const void*>(&deliver_));
++        TRACETOOLS_TRACEPOINT(rclcpp_callback_register,
++            static_cast<const void*>(&deliver_), "s10::FixedReader");
++    }
++
++    std::shared_ptr<void> create_message() override { return allocate_(); }
++    void return_message(std::shared_ptr<void>& msg) override { msg.reset(); }
++    void handle_message(std::shared_ptr<void>& msg, const Info& info) override {
++        if (!matches_any_intra_process_publishers(&info.get_rmw_message_info().publisher_gid)) {
++            dispatch(msg);
++        }
++    }
++
++    void handle_loaned_message(void* data, const Info& info) override {
++#ifdef S10_SUBSCRIBER_OWNS_LOAN
++        // Beginning with Jazzy rclcpp 28.1.23 the subscription owns the loan.
++        auto release = [handle = get_subscription_handle()](void* ptr) {
++            if (ptr && rcl_return_loaned_message_from_subscription(handle.get(), ptr) != RCL_RET_OK) {
++                RCLCPP_ERROR(rclcpp::get_logger("rl_deploy"), "DDS loan: %s",
++                             rcl_get_error_string().str);
++                rcl_reset_error();
++            }
++        };
++        std::shared_ptr<void> msg(data, std::move(release));
++#else
++        // On earlier Jazzy releases the executor returns it after this call.
++        std::shared_ptr<void> msg(data, [](void*) {});
++#endif
++        handle_message(msg, info);
++    }
++
++    // Fixed native ROS messages only, just like the shared-pointer callbacks
++    // supplied to Node::create_subscription at these five call sites.
++    Bytes create_serialized_message() override {
++        return std::make_shared<rclcpp::SerializedMessage>();
++    }
++    void return_serialized_message(Bytes& msg) override { msg.reset(); }
++    void handle_serialized_message(const Bytes&, const Info&) override { wrong_kind(); }
++    rclcpp::dynamic_typesupport::DynamicMessageType::SharedPtr
++    get_shared_dynamic_message_type() override { wrong_kind(); }
++    Dynamic get_shared_dynamic_message() override { wrong_kind(); }
++    rclcpp::dynamic_typesupport::DynamicSerializationSupport::SharedPtr
++    get_shared_dynamic_serialization_support() override { wrong_kind(); }
++    Dynamic create_dynamic_message() override { wrong_kind(); }
++    void return_dynamic_message(Dynamic&) override { wrong_kind(); }
++    void handle_dynamic_message(const Dynamic&, const Info&) override { wrong_kind(); }
++
++private:
++    void dispatch(const std::shared_ptr<void>& msg) const {
++        TRACETOOLS_TRACEPOINT(callback_start, static_cast<const void*>(&deliver_), false);
++        deliver_(msg);
++        TRACETOOLS_TRACEPOINT(callback_end, static_cast<const void*>(&deliver_));
++    }
++
++    [[noreturn]] static void wrong_kind() {
++        throw rclcpp::exceptions::UnimplementedError("S10 typed subscription requires a native ROS message");
++    }
++};
++
++std::shared_ptr<FixedReader> make_reader(
++    const NodePtr& node, const char* name, const rclcpp::QoS& qos,
++    const rosidl_message_type_support_t& type, Allocate allocate, Deliver invoke) {
++    auto topics = node->get_node_topics_interface();
++    auto base = topics->get_node_base_interface();
++    if (base->get_use_intra_process_default() || base->get_enable_topic_statistics_default()) {
++        throw std::logic_error("Use -DS10_FIXED_CALLBACKS=OFF for non-default node options");
++    }
++    // SDK topics are all absolute names and have no parameter-based QoS overrides.
++    const rclcpp::SubscriptionOptions options;
++    auto reader = std::make_shared<FixedReader>(
++        base, type, name, qos, options, allocate, std::move(invoke));
++    topics->add_subscription(reader, options.callback_group);
++    return reader;
++}
++#endif
++}  // namespace s10
 diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/rl_control.cpp b/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/rl_control.cpp
 new file mode 100644
 --- /dev/null
@@ -744,7 +899,7 @@ diff --git a/src/S10_sdk_deploy/state_machine/state_machine_base.h b/src/S10_sdk
  
  #include "state_base.h"
  #include "safe_controller.hpp"
-+#include "rclcpp/utilities.hpp"
++#include "s10_runtime.h"
  
  class TimeTool {
  private:
@@ -757,10 +912,42 @@ diff --git a/src/S10_sdk_deploy/state_machine/state_machine_base.h b/src/S10_sdk
  
          if (run_thread_.joinable()) 
              run_thread_.join();
+@@ -118,7 +119,7 @@
+         set_timer.time_init(5);
+         startTime = set_timer.get_start_time();
+ 
+-        while (rclcpp::ok()) {
++        while (s10::running()) {
+             if (set_timer.time_interrupt()) {
+                 ri_ptr_->RefreshRobotData();
+ 
 diff --git a/src/drdds/CMakeLists.txt b/src/drdds/CMakeLists.txt
 --- a/src/drdds/CMakeLists.txt
 +++ b/src/drdds/CMakeLists.txt
-@@ -31,12 +31,38 @@
+@@ -1,4 +1,22 @@
+ cmake_minimum_required(VERSION 3.5)
++# The native colcon command passes BUILD_PLATFORM to both packages. For a
++# matching sibling SDK and GNU Make job server, start the parts with no
++# ROS dependencies as soon as the compiler is known. The full ROS package
++# is configured, built and installed using the same CMakeLists below.
++set(stage "${CMAKE_CURRENT_SOURCE_DIR}/../S10_sdk_deploy/cmake/stage")
++if(NOT S10_DDS_INNER AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.28 AND
++    CMAKE_GENERATOR STREQUAL "Unix Makefiles" AND EXISTS "${stage}/CMakeLists.txt" AND
++    (BUILD_PLATFORM STREQUAL "arm" OR BUILD_PLATFORM STREQUAL "x86") AND
++    (NOT CMAKE_BUILD_TYPE OR CMAKE_BUILD_TYPE STREQUAL "Release") AND
++    (NOT DEFINED S10_OVERLAP OR S10_OVERLAP) AND NOT CMAKE_TOOLCHAIN_FILE AND
++    NOT AMENT_CMAKE_SYMLINK_INSTALL AND NOT CMAKE_SYSROOT)
++  project(drdds LANGUAGES CXX)
++  include(cmake/Workspace.cmake)
++  if(s10_started)
++    return()
++  endif()
++endif()
++
+ project(drdds)
+ 
+ # Default to C99
+@@ -31,12 +49,33 @@
  file(GLOB_RECURSE SRV_FILES RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/srv" "srv/*.srv")
  list(TRANSFORM SRV_FILES PREPEND "srv/")
  
@@ -773,12 +960,7 @@ diff --git a/src/drdds/CMakeLists.txt b/src/drdds/CMakeLists.txt
 +  include(cmake/DrddsBuild.cmake)
 +endif()
 +
-+# Reserve a place in this Make graph for local SDK object files. The
-+# same native compiler and external job limit apply to all targets.
-+set(stage "${CMAKE_CURRENT_SOURCE_DIR}/../S10_sdk_deploy/cmake/stage")
-+if(_batch_default AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.20 AND
-+    EXISTS "${stage}/CMakeLists.txt")
-+  add_custom_target(s10_headers ALL)
++if(S10_DDS_INNER)
 +  add_custom_target(s10_compile ALL)
 +endif()
 +
@@ -953,6 +1135,61 @@ new file mode 100644
 +    endif()
 +  endforeach()
 +endfunction()
+diff --git a/src/drdds/cmake/Workspace.cmake b/src/drdds/cmake/Workspace.cmake
+new file mode 100644
+--- /dev/null
++++ b/src/drdds/cmake/Workspace.cmake
+@@ -0,0 +1,50 @@
++# Limiting this path to native GNU builds also keeps the ordinary standalone
++# drdds package usable without the SDK, a particular ROS distro, or new CMake.
++if(CMAKE_CROSSCOMPILING OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR
++   NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
++  return()
++endif()
++if(BUILD_PLATFORM STREQUAL "arm")
++  find_program(native_cxx NAMES aarch64-linux-gnu-g++)
++  get_filename_component(native "${native_cxx}" REALPATH)
++  get_filename_component(actual "${CMAKE_CXX_COMPILER}" REALPATH)
++  if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$" OR NOT native STREQUAL actual)
++    return()
++  endif()
++elseif(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
++  return()
++endif()
++
++set(inner "${CMAKE_CURRENT_BINARY_DIR}/native")
++set(options "-DS10_DDS_INNER=ON")
++foreach(name IN ITEMS BUILD_PLATFORM BUILD_TESTING CMAKE_BUILD_TYPE CMAKE_INSTALL_PREFIX
++    CMAKE_C_COMPILER CMAKE_CXX_COMPILER CMAKE_C_FLAGS CMAKE_CXX_FLAGS
++    CMAKE_C_FLAGS_RELEASE CMAKE_CXX_FLAGS_RELEASE CMAKE_EXE_LINKER_FLAGS
++    CMAKE_MODULE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS CMAKE_STATIC_LINKER_FLAGS
++    CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER CMAKE_PREFIX_PATH
++    CMAKE_EXPORT_COMPILE_COMMANDS CMAKE_POSITION_INDEPENDENT_CODE PYTHON_EXECUTABLE
++    Python3_EXECUTABLE DRDDS_BATCH_GENERATION S10_FIXED_CALLBACKS)
++  if(DEFINED ${name})
++    string(REPLACE ";" "\\;" value "${${name}}")
++    list(APPEND options "-D${name}=${value}")
++  endif()
++endforeach()
++# A changed argument must reconfigure the inner package even if its makefile
++# exists. Changes to its own CMake inputs are tracked by CMake as usual.
++file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/s10-options" CONTENT "${options}\n")
++add_custom_command(OUTPUT "${inner}/Makefile"
++  COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_SOURCE_DIR}" -B "${inner}"
++          -G "${CMAKE_GENERATOR}" ${options}
++  DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/s10-options" VERBATIM)
++# The submake inherits slots, with no explicit -j and no parallel override.
++add_custom_target(drdds_all ALL
++  COMMAND "${CMAKE_MAKE_PROGRAM}" -C "${inner}"
++  DEPENDS "${inner}/Makefile" JOB_SERVER_AWARE TRUE VERBATIM)
++add_subdirectory("${stage}" s10-stage)
++add_custom_target(s10_compile
++  COMMAND "${CMAKE_MAKE_PROGRAM}" -C "${inner}" s10_compile
++  DEPENDS "${inner}/Makefile" JOB_SERVER_AWARE TRUE VERBATIM)
++add_dependencies(s10_compile s10_logic interface)
++install(SCRIPT "${inner}/cmake_install.cmake")
++set_property(DIRECTORY APPEND PROPERTY ADDITIONAL_CLEAN_FILES "${inner}")
++set(s10_started TRUE)
 diff --git a/src/drdds/cmake/run_generator.py b/src/drdds/cmake/run_generator.py
 new file mode 100644
 --- /dev/null

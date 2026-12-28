@@ -3,6 +3,7 @@
 #include <net/if.h>
 #include <cstring>
 #include <stdexcept>
+#include <rclcpp/rclcpp.hpp>
 #include "state_base.h"
 #include "dds_command_interface.hpp"
 #include "gamepad_interface.hpp"
