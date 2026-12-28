@@ -22,6 +22,7 @@ def require_isolation():
 def run(executable):
     require_isolation()
     import rclpy
+    from rclpy.qos import DurabilityPolicy, ReliabilityPolicy
     from drdds.msg import (BatteryData, BatteryDataValue, ImuData,
                             JointsData, JointsDataCmd)
 
@@ -75,10 +76,17 @@ def run(executable):
             for pub in (joints, imu, battery):
                 if pub.get_subscription_count() < 1:
                     raise RuntimeError(f'missing reader: {pub.topic_name}')
+            outputs = node.get_publishers_info_by_topic('/JOINTS_CMD')
+            if len(outputs) != 1 or outputs[0].topic_type != 'drdds/msg/JointsDataCmd':
+                raise RuntimeError('expected a single native /JOINTS_CMD writer')
+            qos = outputs[0].qos_profile
+            if (qos.reliability != ReliabilityPolicy.RELIABLE or
+                    qos.durability != DurabilityPolicy.VOLATILE):
+                raise RuntimeError('wrong command QoS')
             expected = tuple(-math.radians(a)*d for a, d in zip(offset, direction))
             if any(abs(x-y) > 1e-5 for row in samples[-30:] for x, y in zip(row, expected)):
                 raise RuntimeError('idle frame does not match the expected offset transform')
-            print('DDS idle: 3 input topics connected, 30 x 16 joint commands checked')
+            print('DDS idle: 3 input topics connected, native Reliable/Volatile, 30 x 16 joint commands checked')
         except BaseException:
             output.seek(0)
             print(output.read()[-1600:].decode(errors='replace'), file=sys.stderr)

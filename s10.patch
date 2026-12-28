@@ -442,7 +442,7 @@ diff --git a/src/S10_sdk_deploy/interface/robot/s10_transport.hpp b/src/S10_sdk_
 new file mode 100644
 --- /dev/null
 +++ b/src/S10_sdk_deploy/interface/robot/s10_transport.hpp
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,26 @@
 +#pragma once
 +
 +#include "s10_runtime.h"
@@ -456,7 +456,12 @@ new file mode 100644
 +
 +namespace s10 {
 +using Command = drdds::msg::JointsDataCmd;
++#ifdef S10_FIXED_CALLBACKS
++class CommandEndpoint;
++using CommandPublisher = std::shared_ptr<CommandEndpoint>;
++#else
 +using CommandPublisher = std::shared_ptr<rclcpp::Publisher<Command, std::allocator<void>>>;
++#endif
 +
 +NodePtr make_node();
 +void spin(const NodePtr& node);
@@ -676,7 +681,7 @@ diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/native_
 new file mode 100644
 --- /dev/null
 +++ b/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/native_ros.cpp
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,175 @@
 +#include "s10_transport.hpp"
 +
 +#include <stdexcept>
@@ -684,6 +689,8 @@ new file mode 100644
 +#include <rclcpp/logging.hpp>
 +#include <rclcpp/node.hpp>
 +#include <rclcpp/node_interfaces/node_topics_interface.hpp>
++#include <rclcpp/publisher_base.hpp>
++#include <rclcpp/publisher_options.hpp>
 +#include <rclcpp/subscription.hpp>
 +#include <rclcpp/utilities.hpp>
 +
@@ -697,12 +704,60 @@ new file mode 100644
 +void spin(const NodePtr& node) { rclcpp::spin(node); }
 +void spin_some(const NodePtr& node) { rclcpp::spin_some(node); }
 +
++#ifndef S10_FIXED_CALLBACKS
 +CommandPublisher command_publisher(const NodePtr& node) {
 +    return node->create_publisher<Command>("/JOINTS_CMD", 10);
 +}
 +void publish(const CommandPublisher& pub, const Command& cmd) { pub->publish(cmd); }
 +
-+#ifdef S10_FIXED_CALLBACKS
++#else
++// This node only sends one native message by const reference. Bind its type
++// once with the original ROS type support and event options. This avoids
++// instantiating the unused intra-process buffer and type-adapter machinery.
++class CommandEndpoint final : public rclcpp::PublisherBase {
++    const rclcpp::PublisherOptions options_;
++
++public:
++    CommandEndpoint(rclcpp::node_interfaces::NodeBaseInterface* base,
++                    const rclcpp::PublisherOptions& options)
++        : PublisherBase(base, "/JOINTS_CMD",
++                        rclcpp::get_message_type_support_handle<Command>(),
++                        options.to_rcl_publisher_options<Command>(rclcpp::QoS(10)),
++                        options.event_callbacks, options.use_default_callbacks),
++          options_(options) {}
++
++    void send(const Command& cmd) {
++        auto* endpoint = publisher_handle_.get();
++        TRACETOOLS_TRACEPOINT(rclcpp_publish, nullptr, static_cast<const void*>(&cmd));
++        const auto result = rcl_publish(endpoint, &cmd, nullptr);
++        if (result == RCL_RET_OK) return;
++
++        // Shutdown can invalidate the context before the last spin returns.
++        if (result == RCL_RET_PUBLISHER_INVALID) {
++            rcl_reset_error();
++            if (rcl_publisher_is_valid_except_context(endpoint)) {
++                const auto* context = rcl_publisher_get_context(endpoint);
++                if (context && !rcl_context_is_valid(context)) return;
++            }
++        }
++        rclcpp::exceptions::throw_from_rcl_error(result, "failed to publish message");
++    }
++};
++
++CommandPublisher command_publisher(const NodePtr& node) {
++    auto topics = node->get_node_topics_interface();
++    auto base = topics->get_node_base_interface();
++    if (base->get_use_intra_process_default()) {
++        throw std::logic_error("Use -DS10_FIXED_CALLBACKS=OFF for intra-process publishers");
++    }
++    const rclcpp::PublisherOptions options;
++    auto writer = std::make_shared<CommandEndpoint>(base, options);
++    topics->add_publisher(writer, options.callback_group);
++    return writer;
++}
++
++void publish(const CommandPublisher& pub, const Command& cmd) { pub->send(cmd); }
++
 +// The five subscriptions in rl_deploy use one shared-pointer callback shape.
 +// Bind that shape once instead of instantiating every rclcpp callback variant
 +// for each message. The ROS executor still takes typed messages directly.
