@@ -6,6 +6,7 @@ from pathlib import Path
 import os
 import platform
 import resource
+import shlex
 import shutil
 import socket
 import subprocess
@@ -48,12 +49,61 @@ def build(root, phase):
     return duration
 
 
+
+def controls(root):
+    # Compile a separate probe *after* both A/B pairs. Use the real target's
+    # defines, headers and libraries with the same toolchain and flags.
+    directory = root/'build/s10_sdk_deploy'
+    target = directory/'CMakeFiles/rl_deploy.dir'
+    config = (target/'flags.make').read_text().splitlines()
+    flags = [arg for line in config if line.startswith(('CXX_DEFINES =', 'CXX_INCLUDES =',
+                                                        'CXX_FLAGS ='))
+             for arg in shlex.split(line.split('=', 1)[1])]
+    link = shlex.split((target/'link.txt').read_text())
+    dest = link.index('-o')
+    if link[dest + 1] != 'rl_deploy':
+        raise RuntimeError('unexpected link output')
+    libs = [arg for arg in link[dest + 2:] if not arg.endswith('.o')]
+    print('Isolated input tests', root.name, flush=True)
+    subprocess.run([CXX, *flags, TESTS/'controls.cpp', '-o', root/'controls',
+                    *libs], cwd=directory, check=True)
+    with_overlay(root, root/'controls')
+
+
+def schedule(root, begin):
+    # mtime marks completion. The actual timer includes configure and install.
+    files = (root/'build').rglob('*.o')
+    end = {}
+    for path in files:
+        target = next((p.name[:-4] for p in path.parents if p.name.endswith('.dir')), '')
+        key = target if target.startswith('drdds') else target + ':' + path.name
+        stamp = (path.stat().st_mtime_ns - begin) / 1e9
+        end[key] = max(end.get(key, 0), stamp)
+    print('Last object per group, seconds from A start')
+    for name, dt in sorted(end.items(), key=lambda row: row[1]):
+        print(f'  {dt:6.3f}  {name}')
+    for pkg in ('drdds', 's10_sdk_deploy'):
+        log = root/'log/latest_build'/pkg/'stdout.log'
+        for line in log.read_text().splitlines():
+            if 'Using freshly' in line or 'Configuring done' in line or 'Generating done' in line:
+                print(pkg, line)
+    for target in ('rl_deploy', 's10_logic', 's10_ros', 'interface'):
+        for path in (root/'build').rglob(f'{target}.dir/flags.make'):
+            for line in path.read_text().splitlines():
+                if line.startswith('CXX_FLAGS'):
+                    print(target, line)
+                    if not {'-O3', '-DNDEBUG', '-fPIC'} <= set(line.split()):
+                        raise RuntimeError(f'Unexpected SDK optimizations for {target}')
+                if 'S10_FIXED_CALLBACKS' in line:
+                    print(target, *[v for v in line.split() if v.startswith('-DS10_')])
+
+
 def pair(root, source):
     if any((root/p).exists() for p in ('build', 'install', 'log')):
         raise RuntimeError('workspace must be clean')
+    begin = time.time_ns()
     a = build(root, 'A')
-    flags = (root/'build/s10_sdk_deploy/CMakeFiles/rl_deploy.dir/flags.make')
-    print(*[ln for ln in flags.read_text().splitlines() if ln.startswith('CXX_FLAGS')])
+    schedule(root, begin)
     old = objects(root)
     shutil.copy2(root/DEPLOY, root/'default_binary')
     if source == GAINS:
@@ -123,6 +173,7 @@ def compare(work):
     with_overlay(alt, 'python3', TESTS/'check_interfaces.py',
                  ref/'install/drdds', alt/'install/drdds')
     for root in (ref, alt):
+        controls(root)
         for binary in (root/'default_binary', root/DEPLOY):
             print('isolated idle test', root.name, binary.name)
             with_overlay(root, 'python3', TESTS/'idle_smoke.py', binary)
