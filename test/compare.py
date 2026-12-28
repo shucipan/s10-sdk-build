@@ -82,8 +82,6 @@ def schedule(root, begin):
         stamp = (path.stat().st_mtime_ns - begin) / 1e9
         end[key] = max(end.get(key, 0), stamp)
     if root.name == 'modified':
-        for item in (root/'build/drdds').rglob('drdds_idl_trees.json'):
-            print('Local IDL syntax intermediate, bytes:', item.stat().st_size)
         events = root/'log/latest_build/events.log'
         if events.exists():
             for line in events.read_text(errors='replace').splitlines():
@@ -96,7 +94,7 @@ def schedule(root, begin):
     for pkg in ('drdds', 's10_sdk_deploy'):
         log = root/'log/latest_build'/pkg/'stdout.log'
         for line in log.read_text().splitlines():
-            if 'Using freshly' in line or 'Configuring done' in line or 'Generating done' in line:
+            if 'ROSIDL front end' in line or 'Using freshly' in line or 'Configuring done' in line or 'Generating done' in line:
                 print(pkg, line)
     for target in ('rl_deploy', 's10_logic', 's10_ros', 'interface'):
         for path in (root/'build').rglob(f'{target}.dir/flags.make'):

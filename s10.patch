@@ -985,7 +985,7 @@ diff --git a/src/drdds/cmake/DrddsBuild.cmake b/src/drdds/cmake/DrddsBuild.cmake
 new file mode 100644
 --- /dev/null
 +++ b/src/drdds/cmake/DrddsBuild.cmake
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,187 @@
 +# Prepend a launcher to the normal ROSIDL generator commands. The native
 +# executables, templates, argument files and generator dependencies stay intact.
 +foreach(_generator IN ITEMS
@@ -994,9 +994,46 @@ new file mode 100644
 +    rosidl_typesupport_introspection_c rosidl_typesupport_introspection_cpp
 +    rosidl_typesupport_fastrtps_c rosidl_typesupport_fastrtps_cpp)
 +  if(DEFINED ${_generator}_BIN AND EXISTS "${${_generator}_BIN}")
++    set(native_${_generator} "${${_generator}_BIN}")
 +    list(INSERT ${_generator}_BIN 0 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/run_generator.py")
 +  endif()
 +endforeach()
++
++# The ROSIDL front ends have a common input and run the same interpreter.
++# Reuse the type-description process on clean builds. The stock Make rules
++# still own their outputs and dependencies, including partial rebuilds.
++function(drdds_group_generators)
++  if(NOT TARGET drdds__rosidl_generator_type_description OR
++      NOT COMMAND get_used_typesupports OR NOT COMMAND rosidl_generator_py_get_typesupports OR
++      NOT "$ENV{ROS_DISTRO}" STREQUAL "jazzy" OR
++      NOT CMAKE_GENERATOR STREQUAL "Unix Makefiles")
++    return()
++  endif()
++  set(schedule "")
++  foreach(tool IN ITEMS rosidl_generator_cpp rosidl_generator_c
++      rosidl_typesupport_cpp rosidl_typesupport_c
++      rosidl_typesupport_introspection_cpp rosidl_typesupport_introspection_c
++      rosidl_typesupport_fastrtps_cpp rosidl_typesupport_fastrtps_c rosidl_generator_py)
++    set(args "${CMAKE_CURRENT_BINARY_DIR}/${tool}__arguments.json")
++    if(NOT EXISTS "${args}" OR NOT DEFINED native_${tool})
++      continue()
++    endif()
++    set(extra "")
++    if(tool MATCHES "^rosidl_typesupport_(c|cpp)$")
++      get_used_typesupports(backends "${tool}")
++      string(REPLACE ";" "\t" entries "${backends}")
++      set(extra "\t--typesupports\t${entries}")
++    elseif(tool STREQUAL "rosidl_generator_c" AND ROSIDL_GENERATOR_C_DISABLE_TYPE_DESCRIPTION_CODEGEN)
++      set(extra "\t--disable-description-codegen")
++    elseif(tool STREQUAL "rosidl_generator_py")
++      rosidl_generator_py_get_typesupports(backends)
++      set(extra "\t--typesupport-impls\t${backends}")
++    endif()
++    string(APPEND schedule "${native_${tool}}\t--generator-arguments-file\t${args}${extra}\n")
++  endforeach()
++  file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/drdds-generators"
++    CONTENT "${schedule}")
++endfunction()
 +
 +# Introspection explicitly specializes a C++ template per message. In a
 +# single translation unit each local field type must have appeared already.
@@ -1110,6 +1147,7 @@ new file mode 100644
 +# Each generator has its own compile flags and export defines. Never batch
 +# across libraries, nor touch the interface list or generator selection.
 +function(drdds_batch_sources)
++  drdds_group_generators()
 +  drdds_description_unity()
 +  if(TARGET drdds__rosidl_typesupport_fastrtps_cpp AND
 +     CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -1194,7 +1232,7 @@ diff --git a/src/drdds/cmake/run_generator.py b/src/drdds/cmake/run_generator.py
 new file mode 100644
 --- /dev/null
 +++ b/src/drdds/cmake/run_generator.py
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,98 @@
 +#!/usr/bin/env python3
 +"""Run a stock rosidl generator, sharing EmPy 3 syntax within this process.
 +
@@ -1248,90 +1286,48 @@ new file mode 100644
 +    rosidl_pycommon.em = SimpleNamespace(**dict(vars(em), Interpreter=Interpreter))
 +
 +
-+
-+def share_idl_parse():
-+    """Share only syntax, never generator objects or executable Python.
-+
-+    The type-description target already parses every file before the generators
-+    run. Its private build-tree intermediate stores the grammar, full input
-+    text and the Lark trees. Every reader recreates its own ROSIDL definitions
-+    from those trees. New/missing inputs use the installed parser as usual.
-+    """
-+    import json
++def invoke(command):
++    previous = sys.argv, sys.path[0]
 +    try:
-+        from lark import Token, Tree
-+        import rosidl_parser.parser as parser
-+        if not all(hasattr(parser, k) for k in ('grammar', 'get_ast_from_idl_string')):
-+            return
-+        arg = sys.argv[sys.argv.index('--generator-arguments-file') + 1]
-+    except (ImportError, ValueError, IndexError):
-+        return
-+    original = parser.get_ast_from_idl_string
-+    path = Path(arg).parent / 'CMakeFiles' / 'drdds_idl_trees.json'
-+
-+    def pack(node):
-+        if isinstance(node, Tree):
-+            return ['rule', str(node.data), [pack(t) for t in node.children]]
-+        if isinstance(node, Token):
-+            return ['token', node.type, node.value]
-+        raise TypeError('unsupported AST node')
-+
-+    def unpack(node):
-+        kind, key, value = node
-+        if kind == 'token':
-+            return Token(key, value)
-+        if kind == 'rule':
-+            return Tree(key, [unpack(t) for t in value])
-+        raise ValueError('unsupported AST node')
-+
-+    if Path(sys.argv[0]).name == 'rosidl_generator_type_description':
-+        trees = {}
-+
-+        def record(source):
-+            tree = original(source)
-+            try:
-+                trees[source] = pack(tree)
-+            except TypeError:
-+                pass
-+            return tree
-+
-+        def save():
-+            if not trees:
-+                return
-+            tmp = path.with_suffix('.tmp')
-+            tmp.write_text(json.dumps([parser.grammar, trees]), encoding='utf-8')
-+            tmp.replace(path)
-+
-+        parser.get_ast_from_idl_string = record
-+        return save
-+
-+    try:
-+        grammar, trees = json.loads(path.read_text(encoding='utf-8'))
-+    except (OSError, ValueError):
-+        return
-+    if grammar != parser.grammar or not isinstance(trees, dict):
-+        return
-+
-+    def reuse(source):
-+        if source in trees:
-+            try:
-+                return unpack(trees[source])
-+            except (ValueError, TypeError, AttributeError):
-+                pass
-+        return original(source)
-+
-+    parser.get_ast_from_idl_string = reuse
-+
-+
-+if __name__ == '__main__':
-+    sys.argv.pop(0)
-+    sys.path[0] = str(Path(sys.argv[0]).parent)
-+    enable_reuse()
-+    finish = share_idl_parse()
-+    try:
-+        runpy.run_path(sys.argv[0], run_name='__main__')
++        sys.argv = command
++        sys.path[0] = str(Path(command[0]).parent)
++        runpy.run_path(command[0], run_name='__main__')
 +    except SystemExit as exc:
 +        if exc.code not in (None, 0):
 +            raise
-+    if finish is not None:
-+        finish()
++    finally:
++        sys.argv, sys.path[0] = previous
++
++
++def run(command):
++    enable_reuse()
++    if Path(command[0]).name != 'rosidl_generator_type_description':
++        return invoke(command)
++    root = Path(command[command.index('--generator-arguments-file') + 1]).parent
++    plan = root / 'CMakeFiles' / 'drdds-generators'
++    if not plan.is_file():
++        return invoke(command)
++
++    # Each back end builds its own definitions from read-only Lark syntax.
++    # Nothing parsed here is saved to disk or reused in a subsequent build.
++    import rosidl_parser.parser as parser
++    parser.get_ast_from_idl_string = lru_cache(maxsize=128)(parser.get_ast_from_idl_string)
++    invoke(command)
++    for line in plan.read_text(encoding='utf-8').splitlines():
++        args = line.split('\t')
++        name = Path(args[0]).name
++        print('ROSIDL front end:', name, flush=True)
++        if name == 'rosidl_generator_py':
++            import os
++            where = Path.cwd()
++            try:
++                os.chdir(root / 'drdds__py')
++                invoke(args)
++            finally:
++                os.chdir(where)
++        else:
++            invoke(args)
++
++
++if __name__ == '__main__':
++    run(sys.argv[1:])
