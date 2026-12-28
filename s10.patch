@@ -1,6 +1,14 @@
 diff --git a/src/S10_sdk_deploy/CMakeLists.txt b/src/S10_sdk_deploy/CMakeLists.txt
 --- a/src/S10_sdk_deploy/CMakeLists.txt
 +++ b/src/S10_sdk_deploy/CMakeLists.txt
+@@ -1,6 +1,6 @@
+ cmake_minimum_required(VERSION 3.10)
+ 
+-project(s10_sdk_deploy)
++project(s10_sdk_deploy LANGUAGES CXX)
+ 
+ # 设置C++标准
+ set(CMAKE_CXX_STANDARD 17)
 @@ -43,8 +43,11 @@
    ${THIRD_PARTY}/onnxruntime/${BUILD_PLATFORM}/include
  )
@@ -37,13 +45,14 @@ diff --git a/src/S10_sdk_deploy/cmake/S10.cmake b/src/S10_sdk_deploy/cmake/S10.c
 new file mode 100644
 --- /dev/null
 +++ b/src/S10_sdk_deploy/cmake/S10.cmake
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,66 @@
 +# Only the private executable opts into the fixed callback shape. Header
 +# consumers and releases other than Jazzy use Node::create_subscription.
 +option(S10_FIXED_CALLBACKS "Use the SDK's fixed Jazzy callback signatures" ON)
 +option(S10_OVERLAP "Build independent SDK objects alongside local ROSIDL targets" ON)
 +
 +function(s10_private_options target)
++  target_compile_definitions(${target} PRIVATE S10_SLIM_HEADERS)
 +  if(S10_FIXED_CALLBACKS AND rclcpp_VERSION VERSION_GREATER_EQUAL 28.0 AND
 +      rclcpp_VERSION VERSION_LESS 29)
 +    target_compile_definitions(${target} PRIVATE S10_FIXED_CALLBACKS)
@@ -90,9 +99,12 @@ new file mode 100644
 +
 +  # Also check the original object targets for a --packages-select rebuild.
 +  # A single Make graph owns all object dependencies, including new headers.
++  if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
++    set(jobserver JOB_SERVER_AWARE TRUE)
++  endif()
 +  add_custom_target(check_s10_parts
-+    COMMAND "${CMAKE_COMMAND}" --build "${build}" --target s10_compile
-+    VERBATIM)
++    COMMAND "${CMAKE_MAKE_PROGRAM}" -C "${build}" s10_compile
++    ${jobserver} VERBATIM)
 +  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${manifest}")
 +  add_library(interface STATIC IMPORTED)
 +  set_property(TARGET interface PROPERTY IMPORTED_LOCATION "${archive}")
@@ -104,7 +116,7 @@ diff --git a/src/S10_sdk_deploy/cmake/stage/CMakeLists.txt b/src/S10_sdk_deploy/
 new file mode 100644
 --- /dev/null
 +++ b/src/S10_sdk_deploy/cmake/stage/CMakeLists.txt
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,66 @@
 +# Entered only by the sibling drdds package in a native colcon workspace.
 +# No configure step, generation or compilation takes place before colcon.
 +cmake_minimum_required(VERSION 3.20)
@@ -150,6 +162,7 @@ new file mode 100644
 +list(REMOVE_ITEM sources "${hardware}")
 +add_library(s10_logic OBJECT "${sdk}/main.cpp" ${sources})
 +ament_target_dependencies(s10_logic rclcpp std_msgs)
++s10_private_options(s10_logic)
 +set_target_properties(s10_logic PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)
 +set_source_files_properties("${sdk}/main.cpp"
 +  "${sdk}/state_machine/parameters/s10_control_parameters.cpp"
@@ -164,11 +177,67 @@ new file mode 100644
 +s10_private_options(s10_ros)
 +add_subdirectory("${sdk}/interface" interface)
 +set_target_properties(interface PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
++add_dependencies(s10_headers s10_ros)
 +add_dependencies(s10_compile s10_ros s10_logic interface)
 +
 +s10_signature(signature "${sdk}" "${CMAKE_INSTALL_PREFIX}")
 +file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/parts" CONTENT
 +  "${signature}\n$<TARGET_FILE:interface>\n$<JOIN:$<TARGET_OBJECTS:s10_logic>,\n>\n$<JOIN:$<TARGET_OBJECTS:s10_ros>,\n>\n")
+diff --git a/src/S10_sdk_deploy/include/types/common_types.h b/src/S10_sdk_deploy/include/types/common_types.h
+--- a/src/S10_sdk_deploy/include/types/common_types.h
++++ b/src/S10_sdk_deploy/include/types/common_types.h
+@@ -1,7 +1,12 @@
+ 
+ #pragma once
+ 
++#ifdef S10_SLIM_HEADERS
++#include <Eigen/Core>
++#else
+ #include <Eigen/Dense>
++#endif
++#include <limits.h>
+ #include <iostream>
+ #include <iomanip>
+ #include <vector>
+diff --git a/src/S10_sdk_deploy/include/utils/basic_function.hpp b/src/S10_sdk_deploy/include/utils/basic_function.hpp
+--- a/src/S10_sdk_deploy/include/utils/basic_function.hpp
++++ b/src/S10_sdk_deploy/include/utils/basic_function.hpp
+@@ -39,13 +39,9 @@
+     return data;
+ }
+ 
+-inline Mat3f RpyToRm(const Vec3f &rpy){
+-    Eigen::AngleAxisf yawAngle(rpy(2), Vec3f::UnitZ());
+-    Eigen::AngleAxisf pitchAngle(rpy(1), Vec3f::UnitY());
+-    Eigen::AngleAxisf rollAngle(rpy(0), Vec3f::UnitX());
+-    Eigen::Quaternion<float> q = yawAngle*pitchAngle*rollAngle;
+-    return q.matrix();
+-}
++#ifndef S10_SLIM_HEADERS
++#include "rotation.hpp"
++#endif
+ 
+ inline float NormalizeAngle(float angle) {
+     float result = std::fmod(angle, 2 * M_PI);
+diff --git a/src/S10_sdk_deploy/include/utils/rotation.hpp b/src/S10_sdk_deploy/include/utils/rotation.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/S10_sdk_deploy/include/utils/rotation.hpp
+@@ -0,0 +1,14 @@
++#pragma once
++
++#include "common_types.h"
++#include <Eigen/Geometry>
++
++// From basic_function.hpp, included only by consumers of RPY conversion.
++using namespace types;
++inline Mat3f RpyToRm(const Vec3f &rpy){
++    Eigen::AngleAxisf yawAngle(rpy(2), Vec3f::UnitZ());
++    Eigen::AngleAxisf pitchAngle(rpy(1), Vec3f::UnitY());
++    Eigen::AngleAxisf rollAngle(rpy(0), Vec3f::UnitX());
++    Eigen::Quaternion<float> q = yawAngle*pitchAngle*rollAngle;
++    return q.matrix();
++}
 diff --git a/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp b/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
 --- a/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
 +++ b/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
@@ -478,11 +547,12 @@ new file mode 100644
 diff --git a/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp b/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
 --- a/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
 +++ b/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
-@@ -13,9 +13,11 @@
+@@ -13,9 +13,12 @@
  #define PI 3.14159265358979323846
  
  #include "policy_runner_base.hpp"
 +#include "s10_gains.h"
++#include <Eigen/LU>
  #include <ctime>
  #include <cmath>
  #include <utility>
@@ -490,7 +560,7 @@ diff --git a/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp b/src/S10_sdk_d
  #include <onnxruntime_cxx_api.h>
  #include <onnxruntime_c_api.h>
  
-@@ -112,8 +114,8 @@
+@@ -112,8 +115,8 @@
  
          // 加载模型
          session_ = Ort::Session(env_, policy_path_.c_str(), session_options_);
@@ -655,7 +725,7 @@ diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/qw_state_machine.h
 diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp b/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp
 --- a/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp
 +++ b/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp
-@@ -14,7 +14,8 @@
+@@ -14,8 +14,10 @@
  #include "s10_policy_runner.hpp"
  #include "robot_interface.h"
  #include "user_command_interface.h"
@@ -663,8 +733,10 @@ diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.h
 +#include <filesystem>
 +#include <functional>
  #include "basic_function.hpp"
++#include "rotation.hpp"
  
  namespace qw {
+     class RLControlState : public StateBase {
 diff --git a/src/S10_sdk_deploy/state_machine/state_machine_base.h b/src/S10_sdk_deploy/state_machine/state_machine_base.h
 --- a/src/S10_sdk_deploy/state_machine/state_machine_base.h
 +++ b/src/S10_sdk_deploy/state_machine/state_machine_base.h
@@ -688,7 +760,7 @@ diff --git a/src/S10_sdk_deploy/state_machine/state_machine_base.h b/src/S10_sdk
 diff --git a/src/drdds/CMakeLists.txt b/src/drdds/CMakeLists.txt
 --- a/src/drdds/CMakeLists.txt
 +++ b/src/drdds/CMakeLists.txt
-@@ -31,12 +31,37 @@
+@@ -31,12 +31,38 @@
  file(GLOB_RECURSE SRV_FILES RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/srv" "srv/*.srv")
  list(TRANSFORM SRV_FILES PREPEND "srv/")
  
@@ -706,6 +778,7 @@ diff --git a/src/drdds/CMakeLists.txt b/src/drdds/CMakeLists.txt
 +set(stage "${CMAKE_CURRENT_SOURCE_DIR}/../S10_sdk_deploy/cmake/stage")
 +if(_batch_default AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.20 AND
 +    EXISTS "${stage}/CMakeLists.txt")
++  add_custom_target(s10_headers ALL)
 +  add_custom_target(s10_compile ALL)
 +endif()
 +
@@ -730,11 +803,11 @@ diff --git a/src/drdds/cmake/DrddsBuild.cmake b/src/drdds/cmake/DrddsBuild.cmake
 new file mode 100644
 --- /dev/null
 +++ b/src/drdds/cmake/DrddsBuild.cmake
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,149 @@
 +# Prepend a launcher to the normal ROSIDL generator commands. The native
 +# executables, templates, argument files and generator dependencies stay intact.
 +foreach(_generator IN ITEMS
-+    rosidl_generator_c rosidl_generator_cpp rosidl_generator_py
++    rosidl_generator_type_description rosidl_generator_c rosidl_generator_cpp rosidl_generator_py
 +    rosidl_typesupport_c rosidl_typesupport_cpp
 +    rosidl_typesupport_introspection_c rosidl_typesupport_introspection_cpp
 +    rosidl_typesupport_fastrtps_c rosidl_typesupport_fastrtps_cpp)
@@ -801,20 +874,61 @@ new file mode 100644
 +  if(outputs)
 +    set(codegen "${target}_sources")
 +    add_custom_target("${codegen}" ALL DEPENDS ${outputs})
++    if(TARGET drdds__rosidl_generator_type_description)
++      add_dependencies("${codegen}" drdds__rosidl_generator_type_description)
++    endif()
 +    add_dependencies("${target}" "${codegen}")
 +  endif()
++endfunction()
++
++# Each Jazzy description unit has file-local variables for every referenced
++# type, even transitive types. Give only those private identifiers a unique
++# prefix per input file. Generated sources and exported names stay untouched.
++function(drdds_description_unity)
++  if(CMAKE_VERSION VERSION_LESS 3.20)
++    get_target_property(sources drdds__rosidl_generator_c SOURCES)
++    foreach(path IN LISTS sources)
++      if(path MATCHES "__description[.]c$")
++        set_source_files_properties("${path}" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
++      endif()
++    endforeach()
++    return()
++  endif()
++
++  set(private_names toplevel_type_raw_source msg_encoding srv_encoding
++                    implicit_encoding idl_encoding)
++  foreach(symbol IN ITEMS builtin_interfaces__msg__Time std_msgs__msg__Header
++                          service_msgs__msg__ServiceEventInfo)
++    list(APPEND private_names "${symbol}__TYPE_NAME" "${symbol}__EXPECTED_HASH")
++  endforeach()
++  foreach(path IN LISTS MSG_FILES)
++    get_filename_component(name "${path}" NAME_WE)
++    list(APPEND private_names drdds__msg__${name}__TYPE_NAME drdds__msg__${name}__EXPECTED_HASH)
++  endforeach()
++  foreach(package IN ITEMS builtin_interfaces service_msgs std_msgs sensor_msgs
++                           geometry_msgs ${rosidl_generate_interfaces_DEPENDENCY_PACKAGE_NAMES})
++    foreach(path IN LISTS ${package}_IDL_FILES)
++      if(path MATCHES "(^|/)msg/([a-zA-Z0-9_]+)[.]idl$")
++        set(symbol "${package}__msg__${CMAKE_MATCH_2}")
++        list(APPEND private_names "${symbol}__TYPE_NAME" "${symbol}__EXPECTED_HASH")
++      endif()
++    endforeach()
++  endforeach()
++  list(REMOVE_DUPLICATES private_names)
++  set(pre "#ifndef DRDDS_LOCAL\n#define DRDDS_CONCAT_I(x,y) x ## _ ## y\n#define DRDDS_CONCAT(x,y) DRDDS_CONCAT_I(x,y)\n#define DRDDS_LOCAL(x) DRDDS_CONCAT(DRDDS_FILE_TAG,x)\n")
++  foreach(symbol IN LISTS private_names)
++    string(APPEND pre "#define ${symbol} DRDDS_LOCAL(${symbol})\n")
++  endforeach()
++  string(APPEND pre "#endif")
++  set_target_properties(drdds__rosidl_generator_c PROPERTIES
++    UNITY_BUILD_UNIQUE_ID DRDDS_FILE_TAG
++    UNITY_BUILD_CODE_BEFORE_INCLUDE "${pre}")
 +endfunction()
 +
 +# Each generator has its own compile flags and export defines. Never batch
 +# across libraries, nor touch the interface list or generator selection.
 +function(drdds_batch_sources)
-+  # Jazzy type descriptions define file-local lookup tables with common names.
-+  get_target_property(_dd_c drdds__rosidl_generator_c SOURCES)
-+  foreach(_source IN LISTS _dd_c)
-+    if(_source MATCHES "__description[.]c$")
-+      set_source_files_properties("${_source}" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
-+    endif()
-+  endforeach()
++  drdds_description_unity()
 +  if(TARGET drdds__rosidl_typesupport_fastrtps_cpp AND
 +     CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 +    # Several generated messages forward-declare the same nested types.
@@ -843,12 +957,12 @@ diff --git a/src/drdds/cmake/run_generator.py b/src/drdds/cmake/run_generator.py
 new file mode 100644
 --- /dev/null
 +++ b/src/drdds/cmake/run_generator.py
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,140 @@
 +#!/usr/bin/env python3
 +"""Run a stock rosidl generator, sharing EmPy 3 syntax within this process.
 +
-+Nothing persists across invocations. Message values, input files, the IDL
-+parser and the per-expansion interpreter state stay with rosidl.
++The first IDL pass also supplies syntax trees to the other generators in
++this build. The templates, compiler back ends and installed files are stock.
 +"""
 +from functools import lru_cache
 +from pathlib import Path
@@ -897,8 +1011,90 @@ new file mode 100644
 +    rosidl_pycommon.em = SimpleNamespace(**dict(vars(em), Interpreter=Interpreter))
 +
 +
++
++def share_idl_parse():
++    """Share only syntax, never generator objects or executable Python.
++
++    The type-description target already parses every file before the generators
++    run. Its private build-tree intermediate stores the grammar, full input
++    text and the Lark trees. Every reader recreates its own ROSIDL definitions
++    from those trees. New/missing inputs use the installed parser as usual.
++    """
++    import json
++    try:
++        from lark import Token, Tree
++        import rosidl_parser.parser as parser
++        if not all(hasattr(parser, k) for k in ('grammar', 'get_ast_from_idl_string')):
++            return
++        arg = sys.argv[sys.argv.index('--generator-arguments-file') + 1]
++    except (ImportError, ValueError, IndexError):
++        return
++    original = parser.get_ast_from_idl_string
++    path = Path(arg).parent / 'CMakeFiles' / 'drdds_idl_trees.json'
++
++    def pack(node):
++        if isinstance(node, Tree):
++            return ['rule', str(node.data), [pack(t) for t in node.children]]
++        if isinstance(node, Token):
++            return ['token', node.type, node.value]
++        raise TypeError('unsupported AST node')
++
++    def unpack(node):
++        kind, key, value = node
++        if kind == 'token':
++            return Token(key, value)
++        if kind == 'rule':
++            return Tree(key, [unpack(t) for t in value])
++        raise ValueError('unsupported AST node')
++
++    if Path(sys.argv[0]).name == 'rosidl_generator_type_description':
++        trees = {}
++
++        def record(source):
++            tree = original(source)
++            try:
++                trees[source] = pack(tree)
++            except TypeError:
++                pass
++            return tree
++
++        def save():
++            if not trees:
++                return
++            tmp = path.with_suffix('.tmp')
++            tmp.write_text(json.dumps([parser.grammar, trees]), encoding='utf-8')
++            tmp.replace(path)
++
++        parser.get_ast_from_idl_string = record
++        return save
++
++    try:
++        grammar, trees = json.loads(path.read_text(encoding='utf-8'))
++    except (OSError, ValueError):
++        return
++    if grammar != parser.grammar or not isinstance(trees, dict):
++        return
++
++    def reuse(source):
++        if source in trees:
++            try:
++                return unpack(trees[source])
++            except (ValueError, TypeError, AttributeError):
++                pass
++        return original(source)
++
++    parser.get_ast_from_idl_string = reuse
++
++
 +if __name__ == '__main__':
 +    sys.argv.pop(0)
 +    sys.path[0] = str(Path(sys.argv[0]).parent)
 +    enable_reuse()
-+    runpy.run_path(sys.argv[0], run_name='__main__')
++    finish = share_idl_parse()
++    try:
++        runpy.run_path(sys.argv[0], run_name='__main__')
++    except SystemExit as exc:
++        if exc.code not in (None, 0):
++            raise
++    if finish is not None:
++        finish()

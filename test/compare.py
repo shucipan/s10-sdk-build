@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 import os
 import platform
+import re
 import resource
 import shlex
 import shutil
@@ -79,6 +80,15 @@ def schedule(root, begin):
         key = target if target.startswith('drdds') else target + ':' + path.name
         stamp = (path.stat().st_mtime_ns - begin) / 1e9
         end[key] = max(end.get(key, 0), stamp)
+    if root.name == 'modified':
+        for item in (root/'build/drdds/CMakeFiles').glob('drdds_idl_trees.json'):
+            print('Local IDL syntax intermediate, bytes:', item.stat().st_size)
+        events = root/'log/latest_build/events.log'
+        if events.exists():
+            for line in events.read_text(errors='replace').splitlines():
+                hit = re.search(r"\[([0-9.]+)\].*?'line': b'.*?((?:Generating |Building |Linking ).*?)\\[nr]", line)
+                if hit:
+                    print('  start', hit[1], hit[2].split('CMakeFiles/')[-1][:100])
     print('Last object per group, seconds from A start')
     for name, dt in sorted(end.items(), key=lambda row: row[1]):
         print(f'  {dt:6.3f}  {name}')
