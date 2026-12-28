@@ -1,0 +1,365 @@
+diff --git a/src/S10_sdk_deploy/CMakeLists.txt b/src/S10_sdk_deploy/CMakeLists.txt
+--- a/src/S10_sdk_deploy/CMakeLists.txt
++++ b/src/S10_sdk_deploy/CMakeLists.txt
+@@ -59,7 +59,7 @@
+ 
+ file(GLOB_RECURSE STATE_MACHINE_SRC "state_machine/*.c*")
+ 
+-add_executable(rl_deploy main.cpp ${STATE_MACHINE_SRC})
++add_executable(rl_deploy ${STATE_MACHINE_SRC} main.cpp run_policy/s10_gains.cpp)
+ 
+ add_library(onnxruntime SHARED IMPORTED)
+ set_target_properties(onnxruntime PROPERTIES IMPORTED_LOCATION "${THIRD_PARTY}/onnxruntime//${BUILD_PLATFORM}/lib/libonnxruntime.so")
+@@ -96,4 +96,4 @@
+   DESTINATION lib/${PROJECT_NAME}
+ )
+ 
+-ament_package()
+\ No newline at end of file
++ament_package()
+diff --git a/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp b/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
+--- a/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
++++ b/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
+@@ -15,6 +15,9 @@
+ #include "common_types.h"
+ #include "robot_interface.h"
+ #include "dds_types.h"
++#include "basic_function.hpp"
++#include "rclcpp/executors.hpp"
++#include "rclcpp/node.hpp"
+ 
+ #include "drdds/msg/joints_data.hpp"
+ #include "drdds/msg/joints_data_cmd.hpp"
+diff --git a/src/S10_sdk_deploy/interface/robot/robot_interface.h b/src/S10_sdk_deploy/interface/robot/robot_interface.h
+--- a/src/S10_sdk_deploy/interface/robot/robot_interface.h
++++ b/src/S10_sdk_deploy/interface/robot/robot_interface.h
+@@ -12,7 +12,7 @@
+ 
+ #include "common_types.h"
+ #include <atomic>
+-#include "rclcpp/rclcpp.hpp"
++namespace rclcpp { class Node; }
+ using namespace types;
+ 
+ namespace interface{
+@@ -27,21 +27,16 @@
+      * @param  robot_name       robot name
+      * @param  dof_num          The number of degrees of freedom of the robot.
+      */
+-    RobotInterface(const std::string& robot_name, int dof_num):robot_name_(robot_name), dof_num_(dof_num){
+-        start_flag_ = true;
+-        joint_cmd_ = Eigen::Matrix<float, Eigen::Dynamic, 5>::Zero(dof_num_, 5);
+-        node_ = std::make_shared<rclcpp::Node>("rl_deploy");
+-
+-    }
++    RobotInterface(const std::string& robot_name, int dof_num);
+     virtual ~RobotInterface(){};
+ 
+     std::string robot_name_;
+     const int dof_num_;
+     Eigen::Matrix<float, Eigen::Dynamic, 5> joint_cmd_;
+     std::atomic<bool> start_flag_;
+-    rclcpp::Node::SharedPtr node_;
++    std::shared_ptr<rclcpp::Node> node_;
+ 
+-    rclcpp::Node::SharedPtr get_node() {
++    std::shared_ptr<rclcpp::Node> get_node() {
+         return node_;
+     }
+     /**
+diff --git a/src/S10_sdk_deploy/run_policy/s10_gains.cpp b/src/S10_sdk_deploy/run_policy/s10_gains.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/S10_sdk_deploy/run_policy/s10_gains.cpp
+@@ -0,0 +1,8 @@
++#include "s10_gains.h"
++
++namespace s10 {
++const JointGains policy_gains{
++    {80.f, 80.f, 80.f, 0.f},   // kp
++    {2.f, 2.f, 2.f, 0.8f}      // kd
++};
++}  // namespace s10
+diff --git a/src/S10_sdk_deploy/run_policy/s10_gains.h b/src/S10_sdk_deploy/run_policy/s10_gains.h
+new file mode 100644
+--- /dev/null
++++ b/src/S10_sdk_deploy/run_policy/s10_gains.h
+@@ -0,0 +1,11 @@
++#pragma once
++
++namespace s10 {
++// One leg: hip x, hip y, knee, wheel. The runner repeats these four entries.
++struct JointGains {
++    float kp[4];
++    float kd[4];
++};
++
++extern const JointGains policy_gains;
++}  // namespace s10
+diff --git a/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp b/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
+--- a/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
++++ b/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
+@@ -13,9 +13,11 @@
+ #define PI 3.14159265358979323846
+ 
+ #include "policy_runner_base.hpp"
++#include "s10_gains.h"
+ #include <ctime>
+ #include <cmath>
+ #include <utility>
++#include <unordered_map>
+ #include <onnxruntime_cxx_api.h>
+ #include <onnxruntime_c_api.h>
+ 
+@@ -112,8 +114,8 @@
+ 
+         // 加载模型
+         session_ = Ort::Session(env_, policy_path_.c_str(), session_options_);
+-        kp_ = Vec4f(80, 80, 80, 0.).replicate(4, 1);
+-        kd_ = Vec4f(2, 2, 2, 0.8).replicate(4, 1);
++        kp_ = Eigen::Map<const Vec4f>(s10::policy_gains.kp).replicate(4, 1);
++        kd_ = Eigen::Map<const Vec4f>(s10::policy_gains.kd).replicate(4, 1);
+         
+         robot2policy_idx = generate_permutation(robot_order, policy_order);
+         policy2robot_idx = generate_permutation(policy_order, robot_order);
+diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/components.h b/src/S10_sdk_deploy/state_machine/quadruped_wheel/components.h
+new file mode 100644
+--- /dev/null
++++ b/src/S10_sdk_deploy/state_machine/quadruped_wheel/components.h
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include "state_base.h"
++
++class UdpServer;
++
++namespace qw {
++// Keep the implementations and their unrelated dependencies in separate
++// translation units. Construction order remains in QwStateMachine::Start.
++std::shared_ptr<RobotInterface> MakeS10();
++std::shared_ptr<UserCommandInterface> MakeDdsCommand(RobotName name);
++void AttachDdsNode(const std::shared_ptr<UserCommandInterface>& commands,
++                   const std::shared_ptr<RobotInterface>& robot);
++std::shared_ptr<UserCommandInterface> MakeGamepad(RobotName name,
++                                              std::shared_ptr<UdpServer>& server);
++std::shared_ptr<StateBase> MakeRLControl(RobotName name,
++                                         const std::shared_ptr<ControllerData>& data);
++}  // namespace qw
+diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/dds_command.cpp b/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/dds_command.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/dds_command.cpp
+@@ -0,0 +1,15 @@
++#include "../components.h"
++#include "dds_command_interface.hpp"
++
++namespace qw {
++std::shared_ptr<UserCommandInterface> MakeDdsCommand(RobotName name) {
++    return std::make_shared<DdsCommandInterface>(name);
++}
++
++void AttachDdsNode(const std::shared_ptr<UserCommandInterface>& commands,
++                   const std::shared_ptr<RobotInterface>& robot) {
++    if (auto dds = std::dynamic_pointer_cast<DdsCommandInterface>(commands)) {
++        dds->SetNode(robot->get_node());
++    }
++}
++}  // namespace qw
+diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/gamepad.cpp b/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/gamepad.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/gamepad.cpp
+@@ -0,0 +1,11 @@
++#include "../components.h"
++#include "udp_server.hpp"
++
++namespace qw {
++std::shared_ptr<UserCommandInterface> MakeGamepad(RobotName name,
++                                              std::shared_ptr<UdpServer>& server) {
++    auto pad = std::make_shared<GamepadInterface>(name);
++    server = std::make_shared<UdpServer>(pad.get());
++    return pad;
++}
++}  // namespace qw
+diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/hardware.cpp b/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/hardware.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/hardware.cpp
+@@ -0,0 +1,16 @@
++#include "../components.h"
++#include "hardware/s10_interface.hpp"
++
++namespace interface {
++RobotInterface::RobotInterface(const std::string& robot_name, int dof_num):robot_name_(robot_name), dof_num_(dof_num){
++    start_flag_ = true;
++    joint_cmd_ = Eigen::Matrix<float, Eigen::Dynamic, 5>::Zero(dof_num_, 5);
++    node_ = std::make_shared<rclcpp::Node>("rl_deploy");
++}
++}  // namespace interface
++
++namespace qw {
++std::shared_ptr<RobotInterface> MakeS10() {
++    return std::make_shared<S10Interface>("S10");
++}
++}  // namespace qw
+diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/rl_control.cpp b/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/rl_control.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/S10_sdk_deploy/state_machine/quadruped_wheel/components/rl_control.cpp
+@@ -0,0 +1,9 @@
++#include "../components.h"
++#include "../rl_control_state.hpp"
++
++namespace qw {
++std::shared_ptr<StateBase> MakeRLControl(RobotName name,
++                                         const std::shared_ptr<ControllerData>& data) {
++    return std::make_shared<RLControlState>(name, "rl_control", data);
++}
++}  // namespace qw
+diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/qw_state_machine.hpp b/src/S10_sdk_deploy/state_machine/quadruped_wheel/qw_state_machine.hpp
+--- a/src/S10_sdk_deploy/state_machine/quadruped_wheel/qw_state_machine.hpp
++++ b/src/S10_sdk_deploy/state_machine/quadruped_wheel/qw_state_machine.hpp
+@@ -15,12 +15,9 @@
+ #include "quadruped_wheel/idle_state.hpp"
+ #include "quadruped_wheel/standup_state.hpp"
+ #include "quadruped_wheel/joint_damping_state.hpp"
+-#include "quadruped_wheel/rl_control_state.hpp"
++#include "components.h"
+ #include "quadruped_wheel/liedown_state.hpp"
+ #include "keyboard_interface.hpp"
+-#include "hardware/s10_interface.hpp"
+-#include "udp_server.hpp"
+-#include "dds_command_interface.hpp"
+ 
+ namespace qw{
+ class QwStateMachine : public StateMachineBase{
+@@ -48,12 +45,9 @@
+         if(remote_cmd_type_ == RemoteCommandType::kKeyBoard){
+             uc_ptr_ = std::make_shared<KeyboardInterface>(robot_name_);
+         }else if(remote_cmd_type_ == RemoteCommandType::kGamepad){
+-            auto gp_ptr = std::make_shared<GamepadInterface>(robot_name_);
+-            udp_server_ = std::make_shared<UdpServer>(gp_ptr.get());
+-            uc_ptr_ = gp_ptr;
++            uc_ptr_ = MakeGamepad(robot_name_, udp_server_);
+         }else if(remote_cmd_type_ == RemoteCommandType::kDDS){
+-            auto dds_ptr = std::make_shared<DdsCommandInterface>(robot_name_);
+-            uc_ptr_ = dds_ptr;
++            uc_ptr_ = MakeDdsCommand(robot_name_);
+         }else{
+             std::cerr << "error user command interface! " << std::endl;
+             exit(0);
+@@ -62,17 +56,14 @@
+ 
+         if(robot_name_ == RobotName::S10){
+    
+-            ri_ptr_ = std::make_shared<S10Interface>("S10");
++            ri_ptr_ = MakeS10();
+             
+             cp_ptr_ = std::make_shared<ControlParameters>(robot_name_);
+         }
+ 
+         // DDS 模式需要共享 ROS 2 节点
+         if(remote_cmd_type_ == RemoteCommandType::kDDS){
+-            auto dds_ptr = std::dynamic_pointer_cast<DdsCommandInterface>(uc_ptr_);
+-            if(dds_ptr){
+-                dds_ptr->SetNode(ri_ptr_->get_node());
+-            }
++            AttachDdsNode(uc_ptr_, ri_ptr_);
+         }
+ 
+         std::shared_ptr<ControllerData> data_ptr = std::make_shared<ControllerData>();
+@@ -86,7 +77,7 @@
+ 
+         idle_controller_ = std::make_shared<IdleState>(robot_name_, "idle_state", data_ptr);
+         standup_controller_ = std::make_shared<StandUpState>(robot_name_, "standup_state", data_ptr);
+-        rl_controller_ = std::make_shared<RLControlState>(robot_name_, "rl_control", data_ptr);
++        rl_controller_ = MakeRLControl(robot_name_, data_ptr);
+         joint_damping_controller_ = std::make_shared<JointDampingState>(robot_name_, "joint_damping", data_ptr);
+         liedown_controller_ = std::make_shared<LieDownState>(robot_name_, "liedown_state", data_ptr);
+ 
+diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp b/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp
+--- a/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp
++++ b/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp
+@@ -14,7 +14,8 @@
+ #include "s10_policy_runner.hpp"
+ #include "robot_interface.h"
+ #include "user_command_interface.h"
+-#include "json.hpp"
++#include <filesystem>
++#include <functional>
+ #include "basic_function.hpp"
+ 
+ namespace qw {
+diff --git a/src/S10_sdk_deploy/state_machine/state_machine_base.h b/src/S10_sdk_deploy/state_machine/state_machine_base.h
+--- a/src/S10_sdk_deploy/state_machine/state_machine_base.h
++++ b/src/S10_sdk_deploy/state_machine/state_machine_base.h
+@@ -13,6 +13,8 @@
+ 
+ #include "state_base.h"
+ #include "safe_controller.hpp"
++#include "rclcpp/executors.hpp"
++#include "rclcpp/utilities.hpp"
+ 
+ class TimeTool {
+ private:
+diff --git a/src/drdds/CMakeLists.txt b/src/drdds/CMakeLists.txt
+--- a/src/drdds/CMakeLists.txt
++++ b/src/drdds/CMakeLists.txt
+@@ -37,6 +37,57 @@
+   DEPENDENCIES geometry_msgs std_msgs sensor_msgs
+ )
+ 
++# Each generator has its own compile flags and export defines. Never batch
++# across libraries, nor touch the interface list or generator selection.
++set(_batch_default OFF)
++if(BUILD_PLATFORM STREQUAL "arm" OR BUILD_PLATFORM STREQUAL "x86")
++  set(_batch_default ON)
++endif()
++option(DRDDS_BATCH_GENERATION "Batch ROSIDL compilation" ${_batch_default})
++if(DRDDS_BATCH_GENERATION AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.16)
++  # Jazzy type descriptions define file-local lookup tables with common names.
++  get_target_property(_dd_c drdds__rosidl_generator_c SOURCES)
++  foreach(_source IN LISTS _dd_c)
++    if(_source MATCHES "__description[.]c$")
++      set_source_files_properties("${_source}" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
++    endif()
++  endforeach()
++  # Put specializations for nested message types before their first use.
++  foreach(_kind IN ITEMS introspection_cpp)
++    set(_library "drdds__rosidl_typesupport_${_kind}")
++    if(TARGET "${_library}")
++      get_target_property(_sources "${_library}" SOURCES)
++      set(_leaf)
++      set(_rest)
++      foreach(_source IN LISTS _sources)
++        if(_source MATCHES "/(joint_data(_cmd)?|meta_type|battery_data_value|imu_data_value|steer_value|joints_data(_cmd)?_value)__type_support[.]cpp$")
++          list(APPEND _leaf "${_source}")
++        else()
++          list(APPEND _rest "${_source}")
++        endif()
++      endforeach()
++      set_property(TARGET "${_library}" PROPERTY SOURCES ${_leaf} ${_rest})
++    endif()
++  endforeach()
++  if(TARGET drdds__rosidl_typesupport_fastrtps_cpp AND
++     CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
++    # Several generated messages forward-declare the same nested types.
++    set_target_properties(drdds__rosidl_typesupport_fastrtps_cpp PROPERTIES
++      UNITY_BUILD_CODE_BEFORE_INCLUDE "#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wredundant-decls\""
++      UNITY_BUILD_CODE_AFTER_INCLUDE "#pragma GCC diagnostic pop")
++  endif()
++  get_property(_dd_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
++  foreach(_dd_target IN LISTS _dd_targets)
++    get_property(_dd_type TARGET "${_dd_target}" PROPERTY TYPE)
++    if(_dd_target MATCHES "^drdds__" AND
++       _dd_type MATCHES "^(STATIC|SHARED|MODULE|OBJECT)_LIBRARY$")
++      set_target_properties("${_dd_target}" PROPERTIES
++        UNITY_BUILD ON
++        UNITY_BUILD_BATCH_SIZE 0)
++    endif()
++  endforeach()
++endif()
++
+ ament_export_dependencies(rosidl_default_runtime)
+ ament_package()
+ 
