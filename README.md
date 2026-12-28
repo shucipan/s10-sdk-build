@@ -2,7 +2,18 @@
 
 针对[云深处开源悬赏 2](https://developer.deeprobotics.cn/community/t/2-10-000-s10-sdk/337)的独立实现，基于 [DeepRoboticsLab/sdk_deploy 的 6032068](https://github.com/DeepRoboticsLab/sdk_deploy/tree/603206852b92bdc9c7214ce55c9b5b28efe434b5)。仓库提供补丁和测试，不分发可执行文件、模型权重或预编译缓存。
 
-**当前状态**　[第一轮原生 ARM64 测试](https://github.com/shucipan/s10-sdk-build/actions/runs/52226728462)的全量耗时是原版的 56.65%，改参重编是原版的 3.34%。[第二轮](https://github.com/shucipan/s10-sdk-build/actions/runs/52229275084)分别为 32.79% 和 3.46%，[第三轮](https://github.com/shucipan/s10-sdk-build/actions/runs/52231115805)为 30.57% 和 3.28%。[第四轮](https://github.com/shucipan/s10-sdk-build/actions/runs/52233110651)为 23.56% 和 3.75%。[第五轮](https://github.com/shucipan/s10-sdk-build/actions/runs/52234056310)为 21.54% 和 3.78%。五轮均通过当轮功能检查。优化仍在进行。尚未在 S10 上测试，未获官方验收。代码和测试设计使用了 AI 辅助。
+[第六轮测试日志](https://github.com/shucipan/s10-sdk-build/actions/runs/52235252164) · [对应代码 4d205d6](https://github.com/shucipan/s10-sdk-build/tree/4d205d6897dcd40b7ac4c3e08e82ebf0596758eb)
+
+这是一次原生 ARM64 云主机的同机对照。两项耗时均进入本轮目标范围，功能测试通过。尚未在 S10 上测试，仍需官方验收。代码和测试设计使用了 AI 辅助。
+
+| 场景 | 原版 | 本次版本 | 耗时占比 | 目标上限 |
+| --- | ---: | ---: | ---: | ---: |
+| A 全量构建 | 54.763 s | 10.449 s | 19.081% | 20% |
+| B 只改 kp 和 kd | 34.988 s | 1.261 s | 3.604% | 10% |
+
+GitHub Actions 原生 ARM64，Ubuntu 24.04，ROS 2 Jazzy，GCC 13.3.0，CMake 3.28.3，GNU Make 四路并行。原版先跑、优化版后跑。均从独立的空构建目录开始，关闭 ccache，未清空系统页缓存。保留 SDK 的 Release 优化选项。上表为该提交的一次实测，其他版本和主机的结果另列。
+
+本轮 drdds 两侧同为 554 个安装文件（忽略 pyc），其中 344 份头文件、Python 源码及接口定义逐字节相符。11 个动态库的 2,252 个导出符号按名称、类别和出现次数比对一致。原版增量编译了 `main.cpp.o`，优化版只编译了 `s10_gains.cpp.o`。两者均重新链接。两组推理的 48,640 个值与各自基线逐字节相符。
 
 ## 改动
 
@@ -21,6 +32,7 @@
 ```sh
 git clone https://github.com/shucipan/s10-sdk-build.git
 cd s10-sdk-build
+git checkout --detach 4d205d6897dcd40b7ac4c3e08e82ebf0596758eb
 bash verify.sh
 ```
 
@@ -39,6 +51,30 @@ A 从空的构建、安装和日志目录开始，包含配置、编译、链接
 | kp | 80, 80, 80, 0 | 81, 82, 83, 0 |
 | kd | 2, 2, 2, 0.8 | 2.25, 2.5, 2.75, 0.85 |
 
+## 在板端分别构建两个干净工作区
+
+在新的空目录执行以下命令，只准备源码和构建，不启动控制程序。使用同一板卡、ROS 环境、工具链和并行配置，记录每次计时。若需固定并行数，两个工作区采用相同设置。
+
+```bash
+git clone https://github.com/shucipan/s10-sdk-build.git validation
+git -C validation checkout --detach 4d205d6897dcd40b7ac4c3e08e82ebf0596758eb
+git clone https://github.com/DeepRoboticsLab/sdk_deploy.git original
+git -C original checkout --detach 603206852b92bdc9c7214ce55c9b5b28efe434b5
+git clone --no-local original modified
+git -C modified checkout --detach 603206852b92bdc9c7214ce55c9b5b28efe434b5
+git -C modified apply --check "$PWD/validation/s10.patch"
+git -C modified apply "$PWD/validation/s10.patch"
+source /opt/ros/jazzy/setup.bash
+export CCACHE_DISABLE=1
+build_sdk() {
+  (cd "$1" && time colcon build --packages-up-to s10_sdk_deploy --cmake-args -DBUILD_PLATFORM=arm)
+}
+build_sdk original
+build_sdk modified
+```
+
+分别只改 `original/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp` 和 `modified/src/S10_sdk_deploy/run_policy/s10_gains.cpp` 中的两组值，再在同一终端依次执行 `build_sdk original` 和 `build_sdk modified`。两次均保留各自 A 的构建目录。上表测试值只用于离线核对，不启动改参后的实机控制。运行对照请用隔离环境的 `verify.sh`。
+
 ## 验证内容
 
 1. 比对安装文件清单、生成的源文件和共享库导出符号。对 20 个消息、1 个服务的请求与响应做 Python 序列化往返测试。
@@ -47,5 +83,9 @@ A 从空的构建、安装和日志目录开始，包含配置、编译、链接
 4. 使用上游策略模型，分别输入静止和变化的观测值，运行两个各 152 帧的序列。覆盖第 149 帧到第 150 帧的增益切换。逐字节比较两种参数下共 48,640 个单精度数，并确认改参确实改变了输出。
 
 脚本通过表示功能断言通过。计时是否达到目标由日志中的 `Host timing targets` 单独报告。不同主机的耗时不能相互换算。机载耗时、实际驱动、控制周期和运动表现仍需由云深处复核。请勿把测试参数部署到真机。
+
+## 前五个版本
+
+[第一轮](https://github.com/shucipan/s10-sdk-build/actions/runs/52226728462)的全量耗时是原版的 56.65%，改参重编是原版的 3.34%。[第二轮](https://github.com/shucipan/s10-sdk-build/actions/runs/52229275084)分别为 32.79% 和 3.46%，[第三轮](https://github.com/shucipan/s10-sdk-build/actions/runs/52231115805)为 30.57% 和 3.28%。[第四轮](https://github.com/shucipan/s10-sdk-build/actions/runs/52233110651)为 23.56% 和 3.75%。[第五轮](https://github.com/shucipan/s10-sdk-build/actions/runs/52234056310)为 21.54% 和 3.78%。五轮均通过当轮功能检查。各轮代码有差异，不合并计时。
 
 上游版权及许可见 [LICENSE](LICENSE)。补丁和验证代码采用相同的 BSD 3-Clause 许可。
